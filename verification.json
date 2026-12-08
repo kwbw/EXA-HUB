@@ -1,0 +1,14 @@
+{
+  "encoding": "scoped local renaming + dense code + base64/XOR; reversible",
+  "decoderExact": true,
+  "compiled": true,
+  "transformedBytecodeEquivalent": [
+    "embedded-0",
+    "main"
+  ],
+  "sourceBytes": 631664,
+  "packedBytes": 848393,
+  "sourceSha256": "f9b4e9a87b5f7cfea648b492d6a7ce3375b8565ed4d17af908ffd3a06c62aa36",
+  "packedSha256": "0c3714718a26f9e6981d62c120b48c8892f0b462057478f48cf981043a6c54a0",
+  "remoteTeleportBootstrap": "https://raw.githubusercontent.com/kwbw/EXA-HUB/main/dist/EXA-HUB.lua"
+}
