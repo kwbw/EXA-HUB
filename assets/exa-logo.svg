@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+<defs><linearGradient id="neon" x1="0" y1="1" x2="1" y2="0"><stop stop-color="#3bf5e2"/><stop offset=".5" stop-color="#7a7cff"/><stop offset="1" stop-color="#ad5bff"/></linearGradient><radialGradient id="core"><stop stop-color="#242344"/><stop offset="1" stop-color="#090b16"/></radialGradient><filter id="glow"><feGaussianBlur stdDeviation="7"/></filter></defs>
+<path d="M256 36 446.5 146v220L256 476 65.5 366V146Z" fill="url(#core)"/>
+<path d="M256 36 446.5 146v220L256 476 65.5 366V146Z" fill="none" stroke="url(#neon)" stroke-width="17" opacity=".55" filter="url(#glow)"/>
+<path d="M256 36 446.5 146v220L256 476 65.5 366V146Z" fill="none" stroke="url(#neon)" stroke-width="8" stroke-linejoin="round"/>
+<path d="M256 66 420.5 161v190L256 446 91.5 351V161Z" fill="none" stroke="url(#neon)" stroke-width="2" opacity=".45"/>
+<path d="M318 161H192v190h126M192 256h104" fill="none" stroke="#f5f1ff" stroke-width="25"/>
+<path d="M192 256h104" stroke="#3bf5e2" stroke-width="25"/>
+<path d="m333 139-27 45" stroke="#ad5bff" stroke-width="16"/>
+<path d="m80 340 22 13m308-194 22 13" stroke="#3bf5e2" stroke-width="7"/>
+</svg>
