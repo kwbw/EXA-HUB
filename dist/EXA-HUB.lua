@@ -1,5 +1,4 @@
 -- EXA HUB distribution; reversible encoding, not encryption.
--- Built by Olivia — https://discord.gg/ojailbreaks
 --[====[
 MIT License
 
