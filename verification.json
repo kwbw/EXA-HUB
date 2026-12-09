@@ -6,10 +6,9 @@
     "embedded-0",
     "main"
   ],
-  "sourceBytes": 633136,
-  "packedBytes": 850357,
-  "sourceSha256": "1bff077ffb2830670c7013f4f9e79f2a9044309345833eb35e0bba9c12e0c945",
-  "packedSha256": "de79c331c64c67ae3ff244081cd1785e02dc6758f14d16863337e92fc68beae5",
+  "sourceBytes": 662892,
+  "packedBytes": 890029,
+  "sourceSha256": "6207ee6a2bf16e3e76716587f1157537db907839b70be8c49977a94119e36406",
+  "packedSha256": "79a4847f5f6783c1b7656779cffd5aa43736fdbb49a0e9d3ffcd012985de7b88",
   "remoteTeleportBootstrap": "https://raw.githubusercontent.com/kwbw/EXA-HUB/main/dist/EXA-HUB.lua"
 }
-
