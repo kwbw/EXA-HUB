@@ -14,6 +14,4 @@ La distribución usa renombrado de variables locales, formato compacto y una env
 
 La recarga tras teletransporte obtiene la distribución de este repositorio. Los perfiles existentes mantienen su espacio local de configuración.
 
-Código recuperado y modificado a partir de [matiasxgod/xgodhub](https://github.com/matiasxgod/xgodhub), commit `056088812cb53e4a15b6e7a9a7b8c511549127ae`. Se conservan los avisos de Obsidian, Lucide y Feather en `THIRD-PARTY-NOTICES.txt` y en la distribución.
-
-Built by Olivia — https://discord.gg/ojailbreaks
+Las licencias de terceros usadas por los componentes incluidos están en `THIRD-PARTY-NOTICES.txt` y se conservan también dentro de la distribución.

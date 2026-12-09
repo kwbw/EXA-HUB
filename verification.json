@@ -7,8 +7,8 @@
     "main"
   ],
   "sourceBytes": 662892,
-  "packedBytes": 890029,
+  "packedBytes": 889975,
   "sourceSha256": "6207ee6a2bf16e3e76716587f1157537db907839b70be8c49977a94119e36406",
-  "packedSha256": "79a4847f5f6783c1b7656779cffd5aa43736fdbb49a0e9d3ffcd012985de7b88",
+  "packedSha256": "19fad035830789f73c2d39d4a4dc980c04c9bf4617ffe1e8c014ac4fa1e0676d",
   "remoteTeleportBootstrap": "https://raw.githubusercontent.com/kwbw/EXA-HUB/main/dist/EXA-HUB.lua"
 }
