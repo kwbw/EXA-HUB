@@ -6,9 +6,22 @@
     "embedded-0",
     "main"
   ],
-  "sourceBytes": 662892,
-  "packedBytes": 889975,
-  "sourceSha256": "6207ee6a2bf16e3e76716587f1157537db907839b70be8c49977a94119e36406",
-  "packedSha256": "19fad035830789f73c2d39d4a4dc980c04c9bf4617ffe1e8c014ac4fa1e0676d",
-  "remoteTeleportBootstrap": "https://raw.githubusercontent.com/kwbw/EXA-HUB/main/dist/EXA-HUB.lua"
+  "sourceBytes": 676752,
+  "packedBytes": 908509,
+  "sourceSha256": "ccbf2e4687bc7bd426ee950dc2fb89a214f36503695e4783ae0021403ec6c4eb",
+  "packedSha256": "ab0e101c133311a5395330cf59e31acb3a3c7ce993ff05c4ba61e39455331bcd",
+  "remoteTeleportBootstrap": "https://raw.githubusercontent.com/kwbw/EXA-HUB/main/dist/EXA-HUB.lua",
+  "version": "recovered-64-classic-magic",
+  "baseCommit": "86b5f92b382084b2545ace10cd043b54e2661ae3",
+  "baseVersion": "recovered-63-routefree",
+  "validation": {
+    "syntheticAimCases": 26,
+    "lobbyStartup": true,
+    "uiControls": 70,
+    "magicToggle": true,
+    "predictionToggle": true,
+    "noFlightPreserved": true,
+    "isolatedProfiles": true,
+    "damageInMission": false
+  }
 }
