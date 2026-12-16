@@ -1,7 +1,7 @@
 -- Operation Z / Bee Swarm route
 if not game:IsLoaded() then game.Loaded:Wait() end
 if game.PlaceId == 1537690962 then
-    local source = game:HttpGet("https://raw.githubusercontent.com/kwbw/EXA-HUB/3869e72ea97ecb68267122088d92747cbd76d604/dist/Operation-Z-BeeSwarm.lua")
+    local source = game:HttpGet("https://raw.githubusercontent.com/kwbw/EXA-HUB/ef3a0d751eb62bc1f657f809915b9e877fae4ebe/dist/Operation-Z-BeeSwarm.lua")
     local run, problem = loadstring(source, "Operation Z | Bee Swarm")
     assert(run, problem)
     return run()
