@@ -1,5 +1,5 @@
 -- Built by Olivia — https://discord.gg/ojailbreaks
--- EXA Kaitun 0.37.0 / Real / self-contained manual launcher.
+-- EXA Kaitun 0.38.0 / Real / self-contained manual launcher.
 assert(game.PlaceId==1537690962,"Open Bee Swarm Simulator first")
 assert(type(getreg)=="function" and type(setfenv)=="function","Real environment functions unavailable")
 local lifecycle=...
@@ -137,6 +137,7 @@ local Config = {
     EventWorkBudget = 180,
     EventResumeSeconds = 30,
     SproutMaxGapSeconds = 180,
+    SproutMaxFarmSeconds = 600,
     SproutRadius = 16,
     AutoGear = true,
     AutoCraft = true,
@@ -199,6 +200,7 @@ Config.QuestGumdropsBudget = math.clamp(math.floor(Config.QuestGumdropsBudget),0
 Config.QuestCraftBudget = math.clamp(math.floor(Config.QuestCraftBudget),0,20)
 Config.EventWorkBudget = math.clamp(Config.EventWorkBudget,30,1800)
 Config.SproutMaxGapSeconds = math.clamp(Config.SproutMaxGapSeconds or 180,30,1800)
+Config.SproutMaxFarmSeconds = math.clamp(Config.SproutMaxFarmSeconds or 600,30,1800)
 Config.ConvertAt = math.clamp(Config.ConvertAt, 0.5, 0.99)
 Config.TokenRadius = math.clamp(Config.TokenRadius, 5, 35)
 Config.TokenDwell = math.clamp(Config.TokenDwell, 0.08, 3)
@@ -330,7 +332,8 @@ local runtime = {
     TokenDefinitions = {},
     TokenLedger = {}, TokenName = nil, TokenPriorityHits = 0,
     Route = nil, RouteLaps = 0, FarmSliceId = 0,
-    SproutName = nil, SproutsPopped = 0, LastSproutField = nil, LastSproutFarmAt = nil,
+    SproutName = nil, SproutsPopped = 0, SproutsAbandoned = 0, LastSproutField = nil, LastSproutFarmAt = nil,
+    LastSproutFarmStartedAt = nil, IgnoredSprouts = setmetatable({}, {__mode="k"}),
     Dodges = 0, LastDodgeAt = 0, ThreatName = nil, ThreatDistance = nil, OrbitSign = 1,
     SoftErrors = 0, ErrorBackoff = nil,
     GearAttempts = {}, GearBought = 0, GearLast = nil, TreatsBought = 0, TreatBuys = 0,
@@ -363,7 +366,7 @@ if env.BSS_KAITUN then
     runtime.PreviousLoot=old.Loot
     runtime.PreviousQuestBudget=old.QuestSupport and {gumdrops=old.QuestSupport.gumdrops,crafts=old.QuestSupport.crafts}
 end
-local API = { Config = Config, Guide = GUIDE, Version = "0.37.0" }
+local API = { Config = Config, Guide = GUIDE, Version = "0.38.0" }
 API.SaveConfig = saveOptions
 API.ConfigPath = optionsPath
 -- ITEM_POLICY_BEGIN
@@ -1470,6 +1473,10 @@ end
 local function sproutOverdue(now)
     if not sproutEnabled() or runtime.LastSproutFarmAt == nil then return false end
     return (now or os.clock()) - runtime.LastSproutFarmAt >= Config.SproutMaxGapSeconds
+end
+local function sproutFarmExpired(now)
+    if not runtime.LastSprout or not runtime.LastSproutFarmStartedAt then return false end
+    return (now or os.clock()) - runtime.LastSproutFarmStartedAt >= Config.SproutMaxFarmSeconds
 end
 local function sproutInterruptProtected(action)
     return action ~= nil and (action.kind == "Recover" or action.kind == "SproutWait"
@@ -4276,11 +4283,13 @@ activeSprout = function(accessible)
     local folder = workspace:FindFirstChild("Sprouts")
     if not folder then return nil end
     for _, sprout in ipairs(folder:GetChildren()) do
-        local body = sproutBody(sprout)
-        if body and body.Parent and body.Transparency < 1 then
-            local field = sproutFieldOf(body)
-            if field and (not accessible or accessible[field.Name]) then
-                return sprout, body, field.Name
+        if not runtime.IgnoredSprouts[sprout] then
+            local body = sproutBody(sprout)
+            if body and body.Parent and body.Transparency < 1 then
+                local field = sproutFieldOf(body)
+                if field and (not accessible or accessible[field.Name]) then
+                    return sprout, body, field.Name
+                end
             end
         end
     end
@@ -4364,6 +4373,9 @@ local function scanEvents(snapshot)
     local function add(target, kind, score)
         local body = eventBody(target, kind)
         if not body or (kind ~= "Meteor" and body.Transparency >= 1) then return end
+        -- A sprout left at its farm limit stays in the world but is no longer
+        -- a candidate for the event scanner either.
+        if kind == "Sprout" and runtime.IgnoredSprouts[target] then return end
         local field = sproutFieldOf(body)
         if not field or not accessible[field.Name] or (runtime.FieldBackoff[field.Name] or 0) > os.clock() then return end
         if (runtime.EventIgnored[target] or 0) > os.clock() then return end
@@ -4477,11 +4489,13 @@ local function fieldSprout(field, position)
     if not folder then return nil end
     local best, bestBody, bestDistance
     for _, sprout in ipairs(folder:GetChildren()) do
-        local body = sproutBody(sprout)
-        if body and body.Parent and body.Transparency < 1 and inside(field, body.Position) then
-            local distance = flatDistance(position, body.Position)
-            if not bestDistance or distance < bestDistance then
-                best, bestBody, bestDistance = sprout, body, distance
+        if not runtime.IgnoredSprouts[sprout] then
+            local body = sproutBody(sprout)
+            if body and body.Parent and body.Transparency < 1 and inside(field, body.Position) then
+                local distance = flatDistance(position, body.Position)
+                if not bestDistance or distance < bestDistance then
+                    best, bestBody, bestDistance = sprout, body, distance
+                end
             end
         end
     end
@@ -5287,6 +5301,7 @@ local function farmSlice(action, generation)
             end
             runtime.LastSprout = nil
             runtime.LastSproutField = nil
+            runtime.LastSproutFarmStartedAt = nil
             runtime.SproutName = nil
         end
         local sprout, sproutBodyPart
@@ -5294,11 +5309,27 @@ local function farmSlice(action, generation)
             sprout, sproutBodyPart = fieldSprout(field, r.Position)
             runtime.SproutName = sprout and sprout.Name or nil
             if sprout then
-                runtime.LastSproutFarmAt = os.clock()
                 if runtime.LastSprout ~= sprout then
                     runtime.LastSprout = sprout
                     runtime.LastSproutField = action.field
+                    runtime.LastSproutFarmStartedAt = os.clock()
                     log("Sprout", "Working on " .. sprout.Name)
+                end
+                if sproutFarmExpired() then
+                    -- One sprout gets a fixed work window. At the limit it is
+                    -- left in place so a sprout that will not pop cannot hold
+                    -- the session forever; other work resumes on the next plan.
+                    runtime.IgnoredSprouts[sprout] = true
+                    runtime.SproutsAbandoned += 1
+                    runtime.LastSproutFarmAt = os.clock()
+                    runtime.LastSprout = nil
+                    runtime.LastSproutField = nil
+                    runtime.LastSproutFarmStartedAt = nil
+                    runtime.SproutName = nil
+                    log("Sprout", "Farm limit of " .. Config.SproutMaxFarmSeconds .. " s reached; leaving " .. sprout.Name)
+                    sprout, sproutBodyPart = nil, nil
+                else
+                    runtime.LastSproutFarmAt = os.clock()
                 end
             end
         end
@@ -7494,6 +7525,8 @@ function API.GetStats()
         hiveFreeCells = snapshot.hiveFreeCells,
         tickets = ((Cache:Get() or {}).Eggs or {}).Ticket or 0,
         sproutGap = status.sproutGap, sproutMaxGap = status.sproutMaxGap,
+        sproutFarmElapsed = status.sproutFarmElapsed, sproutFarmMax = status.sproutFarmMax,
+        sproutsAbandoned = status.sproutsAbandoned,
         errors = #runtime.Errors,
     }
 end
@@ -7519,8 +7552,11 @@ function API.GetStatus()
         eventKind = runtime.EventKind, eventVisits = runtime.EventVisits,
         eventSeconds = runtime.EventTarget and math.floor(os.clock()-runtime.EventSince) or 0,
         sprout = runtime.SproutName, sproutsPopped = runtime.SproutsPopped,
+        sproutsAbandoned = runtime.SproutsAbandoned,
         sproutGap = runtime.LastSproutFarmAt and math.max(0, math.floor(os.clock() - runtime.LastSproutFarmAt)) or 0,
         sproutMaxGap = Config.SproutMaxGapSeconds,
+        sproutFarmElapsed = runtime.LastSprout and runtime.LastSproutFarmStartedAt and math.max(0, math.floor(os.clock() - runtime.LastSproutFarmStartedAt)) or 0,
+        sproutFarmMax = Config.SproutMaxFarmSeconds,
         sproutOverdue = sproutOverdue(),
         sproutWaiting = runtime.LastAction and runtime.LastAction.kind == "SproutWait" or false,
         routeSource = runtime.RouteSource, routeField = runtime.Route and runtime.Route.field, routePoints = runtime.Route and #runtime.Route.points,
@@ -7922,6 +7958,7 @@ function API.SetOption(name, value)
     if name == "TokenChaseRadius" then assert(value >= 30 and value <= 120, "TokenChaseRadius out of range") end
     if name == "SproutRadius" then assert(value >= 6 and value <= 30, "SproutRadius out of range") end
     if name == "SproutMaxGapSeconds" then assert(value >= 30 and value <= 1800, "SproutMaxGapSeconds out of range") end
+    if name == "SproutMaxFarmSeconds" then assert(value >= 30 and value <= 1800, "SproutMaxFarmSeconds out of range") end
     if name == "TreatBuyMinimum" then assert(value >= 0 and value <= 10000 and value % 1 == 0, "TreatBuyMinimum out of range") end
     if name == "TreatBuyAmount" then assert(value >= 1 and value <= 1000 and value % 1 == 0, "TreatBuyAmount out of range") end
     if name == "TreatBuyMax" then assert(value >= 0 and value <= 50 and value % 1 == 0, "TreatBuyMax out of range") end
@@ -7946,12 +7983,14 @@ function API.SetOption(name, value)
 end
 
 function API.RunSelfTests()
-    local saved, keys = {}, { "AutoConvert", "AutoQuest", "AutoFarm", "AutoTokens", "AutoFeedBasicTreats", "FocusNPC", "TreatBudget", "AutoCodes", "AutoEggs", "AutoCombat", "AutoBosses", "AutoSprouts", "AutoEvents", "EventSprouts", "SproutMaxGapSeconds", "CraftUseRoyalJelly", "AutoDispensers", "AutoMemoryMatch" }
+    local saved, keys = {}, { "AutoConvert", "AutoQuest", "AutoFarm", "AutoTokens", "AutoFeedBasicTreats", "FocusNPC", "TreatBudget", "AutoCodes", "AutoEggs", "AutoCombat", "AutoBosses", "AutoSprouts", "AutoEvents", "EventSprouts", "SproutMaxGapSeconds", "SproutMaxFarmSeconds", "CraftUseRoyalJelly", "AutoDispensers", "AutoMemoryMatch" }
     for _, key in ipairs(keys) do saved[key] = Config[key] end
     local spent = runtime.TreatsSpent
     local codesDoneSaved = runtime.CodesDone
     local fieldBackoffSaved = runtime.FieldBackoff
     local lastSproutFarmSaved = runtime.LastSproutFarmAt
+    local planterRetrySaved = API.QuestSupport and API.QuestSupport.planterRetry
+    if API.QuestSupport then API.QuestSupport.planterRetry = os.clock() + 3600 end
     runtime.FieldBackoff = {}
     runtime.LastSproutFarmAt = nil
     runtime.CodesDone = true
@@ -8348,6 +8387,13 @@ function API.RunSelfTests()
     fakeSpot.Name, fakeSpot.Anchored, fakeSpot.Transparency = "Spotlight", true, 0.85
     fakeSpot.Size, fakeSpot.CFrame, fakeSpot.Parent = Vector3.new(500, 24, 24), sproutZone.CFrame + Vector3.new(0, 26, 0), workspace.Sprouts
     assert(sproutBody(fakeSpot) == nil and sproutBody(fakeSprout) == fakeSprout)
+    assert(Config.SproutMaxFarmSeconds == 600, "Default sprout farm limit must be 10 minutes")
+    local lastSproutSaved, sproutStartSaved = runtime.LastSprout, runtime.LastSproutFarmStartedAt
+    assert(not sproutFarmExpired())
+    runtime.LastSprout, runtime.LastSproutFarmStartedAt = fakeSprout, os.clock() - Config.SproutMaxFarmSeconds - 1
+    assert(sproutFarmExpired())
+    runtime.LastSprout, runtime.LastSproutFarmStartedAt = lastSproutSaved, sproutStartSaved
+    table.insert(tests, "Sprout farm limit defaults to ten minutes and expires the worked sprout")
     assert(sproutInterruptProtected({kind="SproutWait"}) and sproutInterruptProtected({kind="Recover"})
         and sproutInterruptProtected({sprout=true}) and not sproutInterruptProtected({kind="Combat"}))
     Config.AutoSprouts = true
@@ -8368,6 +8414,16 @@ function API.RunSelfTests()
     Config.EventSprouts = false
     local directSproutPlan = API.Plan(sproutSnap)
     assert(directSproutPlan.kind == "Farm" and directSproutPlan.field == "EXASproutTestField" and directSproutPlan.sprout == true)
+    runtime.IgnoredSprouts[fakeSprout] = true
+    local ignoredPlan = API.Plan(sproutSnap)
+    assert(ignoredPlan.kind == "Farm" and ignoredPlan.field == "EXASproutFallbackField",
+        "An ignored sprout must not be planned, got " .. tostring(ignoredPlan.field))
+    Config.EventSprouts = true
+    local ignoredEventPlan = API.Plan(sproutSnap)
+    assert(ignoredEventPlan.kind == "Farm" and ignoredEventPlan.field == "EXASproutFallbackField",
+        "An ignored sprout must not be scanned as an event, got " .. tostring(ignoredEventPlan.field))
+    runtime.IgnoredSprouts[fakeSprout] = nil
+    table.insert(tests, "A sprout left at its farm limit is skipped by the planner and event scanner")
     Config.EventSprouts = true
     runtime.LastSproutFarmAt = os.clock() - Config.SproutMaxGapSeconds - 1
     local overdueSproutPlan = API.Plan(sproutSnap)
@@ -8389,6 +8445,10 @@ function API.RunSelfTests()
     assert(not pcall(API.SetOption, "SproutMaxGapSeconds", 29))
     assert(not pcall(API.SetOption, "SproutMaxGapSeconds", 1801))
     assert(pcall(API.SetOption, "SproutMaxGapSeconds", 180))
+    assert(not pcall(API.SetOption, "SproutMaxFarmSeconds", 29))
+    assert(not pcall(API.SetOption, "SproutMaxFarmSeconds", 1801))
+    assert(pcall(API.SetOption, "SproutMaxFarmSeconds", 600))
+    table.insert(tests, "Sprout farm limit rejects out-of-range values and accepts 600 s")
     table.insert(tests, "Plan prioritizes sprouts over Auto Events and conversion, keeps the cap independent of EventSprouts, and waits after the max sprout gap")
     local totalSnap = snapshot()
     totalSnap.treats = 5
@@ -8433,6 +8493,7 @@ function API.RunSelfTests()
     runtime.CodesDone = codesDoneSaved
     runtime.FieldBackoff = fieldBackoffSaved
     runtime.LastSproutFarmAt = lastSproutFarmSaved
+    if API.QuestSupport then API.QuestSupport.planterRetry = planterRetrySaved end
     assert(ok, result)
     return result
 end
@@ -28022,8 +28083,10 @@ return function(api, kit, installLogo)
     toggle(sprouts, "AutoSprouts", "Auto sprouts")
     slider(sprouts, "SproutRadius", "Working radius (studs)", 6, 30, 0)
     slider(sprouts, "SproutMaxGapSeconds", "Max time without a sprout (s)", 30, 1800, 0)
+    slider(sprouts, "SproutMaxFarmSeconds", "Max time farming one sprout (s)", 30, 1800, 0)
     UI.Labels.Sprout = sprouts:AddLabel("Sprout: — | Disappeared: 0")
     sprouts:AddLabel("Sweeps the entire sprout field with a dense zigzag route.")
+    sprouts:AddLabel("At the farm limit the sprout is left in place and other work resumes.")
     sprouts:AddLabel("Past the gap limit, waits for the next sprout before any other work.")
 
     local eventsTab = window:AddTab({ Title = "Events", Icon = "" })
@@ -28307,7 +28370,9 @@ return function(api, kit, installLogo)
         if UI.Labels.Sprout then
             local sproutState = status.sproutWaiting and " | waiting for sprout" or (status.sproutOverdue and " | gap reached" or "")
             local sproutGap = " | No sprout: " .. tostring(status.sproutGap or 0) .. "/" .. tostring(status.sproutMaxGap or 180) .. " s" .. sproutState
-            UI.Labels.Sprout:SetText("Sprout: " .. escape(status.sprout or "-") .. sproutGap .. " | Disappeared: " .. (status.sproutsPopped or 0))
+            local sproutFarm = status.sprout and (" | Farming: " .. tostring(status.sproutFarmElapsed or 0) .. "/" .. tostring(status.sproutFarmMax or 600) .. " s") or ""
+            UI.Labels.Sprout:SetText("Sprout: " .. escape(status.sprout or "-") .. sproutFarm .. sproutGap
+                .. " | Disappeared: " .. (status.sproutsPopped or 0) .. " | Left: " .. (status.sproutsAbandoned or 0))
         end
         if UI.Labels.Decision then
             UI.Labels.Decision:SetText("Reason: "..escape(status.decision or "Waiting")..(status.gainAge and (" | Last farm gain: "..status.gainAge.."s ago") or ""))
