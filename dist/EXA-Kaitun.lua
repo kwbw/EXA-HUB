@@ -1,5 +1,5 @@
 -- Built by Olivia — https://discord.gg/ojailbreaks
--- EXA Kaitun 0.36.0 / Real / self-contained manual launcher.
+-- EXA Kaitun 0.37.0 / Real / self-contained manual launcher.
 assert(game.PlaceId==1537690962,"Open Bee Swarm Simulator first")
 assert(type(getreg)=="function" and type(setfenv)=="function","Real environment functions unavailable")
 local lifecycle=...
@@ -136,6 +136,7 @@ local Config = {
     EventMaxSeconds = 120,
     EventWorkBudget = 180,
     EventResumeSeconds = 30,
+    SproutMaxGapSeconds = 180,
     SproutRadius = 16,
     AutoGear = true,
     AutoCraft = true,
@@ -172,7 +173,9 @@ local Config = {
 }
 -- Profiles are isolated by Roblox account, even in a shared executor workspace.
 local optionsPath = "EXA_BSS_Options_" .. tostring(player.UserId) .. ".json"
+local suppressSave = false
 local function saveOptions()
+    if suppressSave then return true end
     local ok, err = pcall(function()
         writefile(optionsPath, HttpService:JSONEncode({ version = 1, options = Config }))
     end)
@@ -195,6 +198,7 @@ end
 Config.QuestGumdropsBudget = math.clamp(math.floor(Config.QuestGumdropsBudget),0,100)
 Config.QuestCraftBudget = math.clamp(math.floor(Config.QuestCraftBudget),0,20)
 Config.EventWorkBudget = math.clamp(Config.EventWorkBudget,30,1800)
+Config.SproutMaxGapSeconds = math.clamp(Config.SproutMaxGapSeconds or 180,30,1800)
 Config.ConvertAt = math.clamp(Config.ConvertAt, 0.5, 0.99)
 Config.TokenRadius = math.clamp(Config.TokenRadius, 5, 35)
 Config.TokenDwell = math.clamp(Config.TokenDwell, 0.08, 3)
@@ -326,7 +330,7 @@ local runtime = {
     TokenDefinitions = {},
     TokenLedger = {}, TokenName = nil, TokenPriorityHits = 0,
     Route = nil, RouteLaps = 0, FarmSliceId = 0,
-    SproutName = nil, SproutsPopped = 0, LastSproutField = nil,
+    SproutName = nil, SproutsPopped = 0, LastSproutField = nil, LastSproutFarmAt = nil,
     Dodges = 0, LastDodgeAt = 0, ThreatName = nil, ThreatDistance = nil, OrbitSign = 1,
     SoftErrors = 0, ErrorBackoff = nil,
     GearAttempts = {}, GearBought = 0, GearLast = nil, TreatsBought = 0, TreatBuys = 0,
@@ -359,7 +363,7 @@ if env.BSS_KAITUN then
     runtime.PreviousLoot=old.Loot
     runtime.PreviousQuestBudget=old.QuestSupport and {gumdrops=old.QuestSupport.gumdrops,crafts=old.QuestSupport.crafts}
 end
-local API = { Config = Config, Guide = GUIDE, Version = "0.36.0" }
+local API = { Config = Config, Guide = GUIDE, Version = "0.37.0" }
 API.SaveConfig = saveOptions
 API.ConfigPath = optionsPath
 -- ITEM_POLICY_BEGIN
@@ -1457,9 +1461,18 @@ end
 local activeSprout
 local eventAction
 local bossAction
+local function sproutEnabled()
+    -- EventSprouts only gates the in-field event scanner. The direct sprout
+    -- priority and gap cap follow AutoSprouts so a 3-minute cap cannot be
+    -- disabled accidentally by an event toggle.
+    return Config.AutoSprouts and Config.AutoFarm
+end
+local function sproutOverdue(now)
+    if not sproutEnabled() or runtime.LastSproutFarmAt == nil then return false end
+    return (now or os.clock()) - runtime.LastSproutFarmAt >= Config.SproutMaxGapSeconds
+end
 local function sproutAction(snapshot)
-    if Config.AutoEvents then return nil end
-    if not (Config.AutoSprouts and Config.AutoFarm) then return nil end
+    if not sproutEnabled() then return nil end
     local accessible = {}
     for _, f in ipairs(snapshot.fields or {}) do accessible[f.name] = true end
     local _, _, fieldName = activeSprout(accessible)
@@ -3046,6 +3059,19 @@ function API.Plan(snapshot)
     local blocked = {}
     if snapshot.health and snapshot.maxHealth and snapshot.health < snapshot.maxHealth * 0.55 then
         return { kind = "Recover", reason = "Recover health at the hive" }, blocked
+    end
+    -- A sprout is a live server event and outranks loot, conversions, bosses,
+    -- quests and other events whenever one is accessible. Once the configured
+    -- gap elapses with no sprout to work, wait for one instead of farming
+    -- something else.
+    if sproutEnabled() then
+        local sprout = sproutAction(snapshot)
+        if sprout then return sprout, blocked end
+        if sproutOverdue() then
+            local elapsed = math.floor(os.clock() - runtime.LastSproutFarmAt)
+            return { kind = "SproutWait", reason = "Waiting for a sprout: " .. elapsed
+                .. " s without farming one (limit " .. Config.SproutMaxGapSeconds .. " s)" }, blocked
+        end
     end
     if Config.AutoTokens then
         if API.EventFinished() and runtime.EventField then
@@ -5157,7 +5183,7 @@ local function farmSlice(action, generation)
             if action.boost and (not boosted or boosted.field~=action.field) then return end
             if not action.boost and boosted and boosted.field~=action.field then return end
         end
-        if not action.boost and Config.AutoEvents and now >= nextEventScan and now >= runtime.EventResumeAt then
+        if not action.boost and not action.sprout and Config.AutoEvents and now >= nextEventScan and now >= runtime.EventResumeAt then
             nextEventScan = now + 0.5
             local candidates = scanEvents(runtime.LastSnapshot or {})
             local urgent = candidates[1]
@@ -5263,10 +5289,13 @@ local function farmSlice(action, generation)
         if Config.AutoSprouts then
             sprout, sproutBodyPart = fieldSprout(field, r.Position)
             runtime.SproutName = sprout and sprout.Name or nil
-            if sprout and runtime.LastSprout ~= sprout then
-                runtime.LastSprout = sprout
-                runtime.LastSproutField = action.field
-                log("Sprout", "Working on " .. sprout.Name)
+            if sprout then
+                runtime.LastSproutFarmAt = os.clock()
+                if runtime.LastSprout ~= sprout then
+                    runtime.LastSprout = sprout
+                    runtime.LastSproutField = action.field
+                    log("Sprout", "Working on " .. sprout.Name)
+                end
             end
         end
         local activeBody = action.eventTarget and eventBody(action.eventTarget, action.eventKind)
@@ -7460,6 +7489,7 @@ function API.GetStats()
         monstersKilled = runtime.MonstersKilled, monsterLast = runtime.MonsterLast,
         hiveFreeCells = snapshot.hiveFreeCells,
         tickets = ((Cache:Get() or {}).Eggs or {}).Ticket or 0,
+        sproutGap = status.sproutGap, sproutMaxGap = status.sproutMaxGap,
         errors = #runtime.Errors,
     }
 end
@@ -7485,6 +7515,10 @@ function API.GetStatus()
         eventKind = runtime.EventKind, eventVisits = runtime.EventVisits,
         eventSeconds = runtime.EventTarget and math.floor(os.clock()-runtime.EventSince) or 0,
         sprout = runtime.SproutName, sproutsPopped = runtime.SproutsPopped,
+        sproutGap = runtime.LastSproutFarmAt and math.max(0, math.floor(os.clock() - runtime.LastSproutFarmAt)) or 0,
+        sproutMaxGap = Config.SproutMaxGapSeconds,
+        sproutOverdue = sproutOverdue(),
+        sproutWaiting = runtime.LastAction and runtime.LastAction.kind == "SproutWait" or false,
         routeSource = runtime.RouteSource, routeField = runtime.Route and runtime.Route.field, routePoints = runtime.Route and #runtime.Route.points,
         routeIndex = runtime.Route and runtime.Route.index, routeLaps = runtime.RouteLaps,
         antiAFK = Config.AutoAntiAFK, antiAFKTicks = runtime.AntiAFKTicks,
@@ -7706,7 +7740,7 @@ function API.Step()
     return ok, result
 end
 
-function API.Start()
+function API.Start(preserveSproutTimer)
     if runtime.Running then return false, "Already running" end
     if runtime.Busy then return false, "Previous action is still finishing" end
     runtime.Running = true
@@ -7714,6 +7748,7 @@ function API.Start()
     runtime.Generation += 1
     local generation = runtime.Generation
     local start = os.clock()
+    if not preserveSproutTimer or runtime.LastSproutFarmAt == nil then runtime.LastSproutFarmAt = start end
     local sessionCore = player.CoreStats
     local sessionCompleted = #(((Cache:Get() or {}).Quests or {}).Completed or {})
     runtime.Session = { startedAt = start, honeyStart = sessionCore.Honey.Value, pollenStart = sessionCore.Pollen.Value,
@@ -7744,7 +7779,7 @@ end
 task.spawn(function()
     while true do
         task.wait(0.5)
-        if runtime.Running and not runtime.BloomPreempting and Config.AutoQuest and Config.AutoFarm
+        if runtime.Running and not runtime.BloomPreempting and not runtime.SproutPreempting and Config.AutoQuest and Config.AutoFarm
             and os.clock() >= (runtime.BloomPreemptAt or 0) then
             local snapshot = runtime.LastSnapshot
             local last = runtime.LastAction
@@ -7773,9 +7808,32 @@ task.spawn(function()
                     API.Stop()
                     local deadline = os.clock() + 6
                     while runtime.Busy and os.clock() < deadline do task.wait(0.05) end
-                    if not runtime.Busy and not runtime.Running then API.Start() end
+                    if not runtime.Busy and not runtime.Running then API.Start(true) end
                     runtime.BloomPreempting = false
                 end
+            end
+        end
+    end
+end)
+
+-- The sprout gap is a hard limit, not just a planner hint. If a boss,
+-- Memory Match or other long action crosses the limit, interrupt it and let
+-- the next plan farm an active sprout or wait for one.
+task.spawn(function()
+    while true do
+        task.wait(0.25)
+        if runtime.Running and runtime.Busy and not runtime.SproutPreempting and not runtime.BloomPreempting
+            and sproutOverdue() then
+            local last = runtime.LastAction
+            local protected = last and (last.kind == "Recover" or last.sprout or last.eventKind == "Sprout")
+            if not protected then
+                runtime.SproutPreempting = true
+                log("Sprout", "Max gap reached; interrupting " .. tostring(last and last.kind or "action"))
+                API.Stop()
+                local deadline = os.clock() + 6
+                while runtime.Busy and os.clock() < deadline do task.wait(0.05) end
+                if not runtime.Busy and not runtime.Running then API.Start(true) end
+                runtime.SproutPreempting = false
             end
         end
     end
@@ -7860,6 +7918,7 @@ function API.SetOption(name, value)
     if name == "FleeHealth" then assert(value >= 0.4 and value <= 0.95, "FleeHealth out of range") end
     if name == "TokenChaseRadius" then assert(value >= 30 and value <= 120, "TokenChaseRadius out of range") end
     if name == "SproutRadius" then assert(value >= 6 and value <= 30, "SproutRadius out of range") end
+    if name == "SproutMaxGapSeconds" then assert(value >= 30 and value <= 1800, "SproutMaxGapSeconds out of range") end
     if name == "TreatBuyMinimum" then assert(value >= 0 and value <= 10000 and value % 1 == 0, "TreatBuyMinimum out of range") end
     if name == "TreatBuyAmount" then assert(value >= 1 and value <= 1000 and value % 1 == 0, "TreatBuyAmount out of range") end
     if name == "TreatBuyMax" then assert(value >= 0 and value <= 50 and value % 1 == 0, "TreatBuyMax out of range") end
@@ -7884,17 +7943,22 @@ function API.SetOption(name, value)
 end
 
 function API.RunSelfTests()
-    local saved, keys = {}, { "AutoConvert", "AutoQuest", "AutoFarm", "AutoTokens", "AutoFeedBasicTreats", "FocusNPC", "TreatBudget", "AutoCodes", "AutoEggs", "AutoCombat", "AutoBosses", "AutoSprouts", "AutoEvents", "CraftUseRoyalJelly" }
+    local saved, keys = {}, { "AutoConvert", "AutoQuest", "AutoFarm", "AutoTokens", "AutoFeedBasicTreats", "FocusNPC", "TreatBudget", "AutoCodes", "AutoEggs", "AutoCombat", "AutoBosses", "AutoSprouts", "AutoEvents", "EventSprouts", "SproutMaxGapSeconds", "CraftUseRoyalJelly", "AutoDispensers", "AutoMemoryMatch" }
     for _, key in ipairs(keys) do saved[key] = Config[key] end
     local spent = runtime.TreatsSpent
     local codesDoneSaved = runtime.CodesDone
     local fieldBackoffSaved = runtime.FieldBackoff
+    local lastSproutFarmSaved = runtime.LastSproutFarmAt
     runtime.FieldBackoff = {}
+    runtime.LastSproutFarmAt = nil
     runtime.CodesDone = true
-    Config.AutoConvert, Config.AutoQuest, Config.AutoFarm, Config.AutoTokens, Config.AutoFeedBasicTreats = true, true, true, true, true
+    Config.AutoConvert, Config.AutoQuest, Config.AutoFarm, Config.AutoTokens, Config.AutoFeedBasicTreats = true, true, true, false, true
     Config.AutoBosses = false
     Config.AutoSprouts = false
     Config.AutoEvents = false
+    -- Live dispenser/Memory Match state must not change pure planner assertions.
+    Config.AutoDispensers = false
+    Config.AutoMemoryMatch = false
     Config.FocusNPC, Config.TreatBudget, runtime.TreatsSpent = "", 100, 0
     local function run()
     local function snapshot()
@@ -8282,6 +8346,9 @@ function API.RunSelfTests()
     fakeSpot.Size, fakeSpot.CFrame, fakeSpot.Parent = Vector3.new(500, 24, 24), sproutZone.CFrame + Vector3.new(0, 26, 0), workspace.Sprouts
     assert(sproutBody(fakeSpot) == nil and sproutBody(fakeSprout) == fakeSprout)
     Config.AutoSprouts = true
+    local eventSproutsSaved = Config.EventSprouts
+    Config.EventSprouts = true
+    runtime.LastSproutFarmAt = nil
     local sproutSnap = snapshot()
     sproutSnap.fields = {
         { name = "EXASproutTestField", multiplier = 1, colors = { Red = 0.2, Blue = 0.2, White = 0.2 }, risk = 0 },
@@ -8290,12 +8357,34 @@ function API.RunSelfTests()
     sproutSnap.quests = { { name = "Sprout test", npc = "Black Bear", tasks = { taskObjective("Collect Pollen", { color = "White" }) } } }
     local plannedSprout = API.Plan(sproutSnap)
     assert(plannedSprout.kind == "Farm" and plannedSprout.field == "EXASproutTestField" and plannedSprout.sprout == true)
+    Config.AutoEvents = true
+    local eventSproutPlan = API.Plan(sproutSnap)
+    assert(eventSproutPlan.kind == "Farm" and eventSproutPlan.field == "EXASproutTestField" and eventSproutPlan.sprout == true)
+    Config.EventSprouts = false
+    local directSproutPlan = API.Plan(sproutSnap)
+    assert(directSproutPlan.kind == "Farm" and directSproutPlan.field == "EXASproutTestField" and directSproutPlan.sprout == true)
+    Config.EventSprouts = true
+    runtime.LastSproutFarmAt = os.clock() - Config.SproutMaxGapSeconds - 1
+    local overdueSproutPlan = API.Plan(sproutSnap)
+    assert(overdueSproutPlan.kind == "Farm" and overdueSproutPlan.field == "EXASproutTestField" and overdueSproutPlan.sprout == true)
     fakeSprout:Destroy()
     fakeSpot:Destroy()
     sproutZone:Destroy()
+    local fullSnap = snapshot()
+    fullSnap.pollen = fullSnap.capacity * 0.95
+    local fullWait = API.Plan(fullSnap)
+    assert(fullWait.kind == "SproutWait", "Overdue sprout cap must outrank conversion, got " .. tostring(fullWait.kind))
+    local waitPlan = API.Plan(sproutSnap)
+    assert(waitPlan.kind == "SproutWait" and tostring(waitPlan.reason):find("Waiting for a sprout", 1, true) ~= nil)
+    runtime.LastSproutFarmAt = nil
+    Config.AutoEvents = false
+    Config.EventSprouts = eventSproutsSaved
     local plannedPlain = API.Plan(sproutSnap)
     assert(plannedPlain.kind == "Farm" and plannedPlain.field == "EXASproutFallbackField")
-    table.insert(tests, "Plan travels to an accessible sprout field and ignores the Spotlight beam")
+    assert(not pcall(API.SetOption, "SproutMaxGapSeconds", 29))
+    assert(not pcall(API.SetOption, "SproutMaxGapSeconds", 1801))
+    assert(pcall(API.SetOption, "SproutMaxGapSeconds", 180))
+    table.insert(tests, "Plan prioritizes sprouts over Auto Events and conversion, keeps the cap independent of EventSprouts, and waits after the max sprout gap")
     local totalSnap = snapshot()
     totalSnap.treats = 5
     totalSnap.quests = { { name = "Total test", npc = "Science Bear", tasks = {
@@ -8331,11 +8420,14 @@ function API.RunSelfTests()
     table.insert(tests, "Have Total petals plan a Bloom and unknown totals stay explicitly blocked")
     return tests
     end
+    suppressSave = true
     local ok, result = pcall(run)
+    suppressSave = false
     for _, key in ipairs(keys) do Config[key] = saved[key] end
     runtime.TreatsSpent = spent
     runtime.CodesDone = codesDoneSaved
     runtime.FieldBackoff = fieldBackoffSaved
+    runtime.LastSproutFarmAt = lastSproutFarmSaved
     assert(ok, result)
     return result
 end
@@ -27924,8 +28016,10 @@ return function(api, kit, installLogo)
     local sprouts = farm:AddSection("Sprouts", "Right")
     toggle(sprouts, "AutoSprouts", "Auto sprouts")
     slider(sprouts, "SproutRadius", "Working radius (studs)", 6, 30, 0)
+    slider(sprouts, "SproutMaxGapSeconds", "Max time without a sprout (s)", 30, 1800, 0)
     UI.Labels.Sprout = sprouts:AddLabel("Sprout: — | Disappeared: 0")
     sprouts:AddLabel("Sweeps the entire sprout field with a dense zigzag route.")
+    sprouts:AddLabel("Past the gap limit, waits for the next sprout before any other work.")
 
     local eventsTab = window:AddTab({ Title = "Events", Icon = "" })
     local eventOptions = eventsTab:AddSection("Auto Events", "Left")
@@ -28206,7 +28300,9 @@ return function(api, kit, installLogo)
                 .. " (" .. escape(status.routeField or "—") .. ")")
         end
         if UI.Labels.Sprout then
-            UI.Labels.Sprout:SetText("Sprout: " .. escape(status.sprout or "—") .. " | Disappeared: " .. (status.sproutsPopped or 0))
+            local sproutState = status.sproutWaiting and " | waiting for sprout" or (status.sproutOverdue and " | gap reached" or "")
+            local sproutGap = " | No sprout: " .. tostring(status.sproutGap or 0) .. "/" .. tostring(status.sproutMaxGap or 180) .. " s" .. sproutState
+            UI.Labels.Sprout:SetText("Sprout: " .. escape(status.sprout or "-") .. sproutGap .. " | Disappeared: " .. (status.sproutsPopped or 0))
         end
         if UI.Labels.Decision then
             UI.Labels.Decision:SetText("Reason: "..escape(status.decision or "Waiting")..(status.gainAge and (" | Last farm gain: "..status.gainAge.."s ago") or ""))
