@@ -18,6 +18,10 @@ La recarga tras teletransporte obtiene la distribución de este repositorio. Los
 
 Las licencias de terceros usadas por los componentes incluidos están en `THIRD-PARTY-NOTICES.txt` y se conservan también dentro de la distribución.
 
+## Bee Swarm Simulator (PlaceId 1537690962)
+
+`loader.lua` comprueba `game.PlaceId`: si es `1537690962` descarga y ejecuta `dist/EXA-Kaitun.lua`; en cualquier otro juego carga EXA HUB v64.
+
 ## Actualización v64
 
 Se conservan las mejoras de `recovered-63-routefree` y se añaden Magic Bullets y Aim Prediction, desactivados por defecto en perfiles nuevos. Se mantiene la interfaz clásica con tamaño mínimo legible y corrección de los tamaños guardados demasiado estrechos.
