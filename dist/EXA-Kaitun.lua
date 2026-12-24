@@ -1471,6 +1471,10 @@ local function sproutOverdue(now)
     if not sproutEnabled() or runtime.LastSproutFarmAt == nil then return false end
     return (now or os.clock()) - runtime.LastSproutFarmAt >= Config.SproutMaxGapSeconds
 end
+local function sproutInterruptProtected(action)
+    return action ~= nil and (action.kind == "Recover" or action.kind == "SproutWait"
+        or action.sprout or action.eventKind == "Sprout")
+end
 local function sproutAction(snapshot)
     if not sproutEnabled() then return nil end
     local accessible = {}
@@ -7825,8 +7829,7 @@ task.spawn(function()
         if runtime.Running and runtime.Busy and not runtime.SproutPreempting and not runtime.BloomPreempting
             and sproutOverdue() then
             local last = runtime.LastAction
-            local protected = last and (last.kind == "Recover" or last.sprout or last.eventKind == "Sprout")
-            if not protected then
+            if not sproutInterruptProtected(last) then
                 runtime.SproutPreempting = true
                 log("Sprout", "Max gap reached; interrupting " .. tostring(last and last.kind or "action"))
                 API.Stop()
@@ -8345,6 +8348,8 @@ function API.RunSelfTests()
     fakeSpot.Name, fakeSpot.Anchored, fakeSpot.Transparency = "Spotlight", true, 0.85
     fakeSpot.Size, fakeSpot.CFrame, fakeSpot.Parent = Vector3.new(500, 24, 24), sproutZone.CFrame + Vector3.new(0, 26, 0), workspace.Sprouts
     assert(sproutBody(fakeSpot) == nil and sproutBody(fakeSprout) == fakeSprout)
+    assert(sproutInterruptProtected({kind="SproutWait"}) and sproutInterruptProtected({kind="Recover"})
+        and sproutInterruptProtected({sprout=true}) and not sproutInterruptProtected({kind="Combat"}))
     Config.AutoSprouts = true
     local eventSproutsSaved = Config.EventSprouts
     Config.EventSprouts = true
