@@ -3077,8 +3077,13 @@ function API.Plan(snapshot)
     -- something else.
     if sproutEnabled() then
         local sprout = sproutAction(snapshot)
-        if sprout then return sprout, blocked end
-        if sproutOverdue() then
+        -- A farm slice stops at the convert threshold, so a full backpack has
+        -- to convert first or the plan and the slice would livelock on the
+        -- sprout until it disappears.
+        local backpackFull = (snapshot.capacity or 0) <= 0
+            or (snapshot.pollen or 0) >= snapshot.capacity * Config.ConvertAt
+        if sprout and not backpackFull then return sprout, blocked end
+        if not sprout and sproutOverdue() then
             local elapsed = math.floor(os.clock() - runtime.LastSproutFarmAt)
             return { kind = "SproutWait", reason = "Waiting for a sprout: " .. elapsed
                 .. " s without farming one (limit " .. Config.SproutMaxGapSeconds .. " s)" }, blocked
@@ -5190,10 +5195,12 @@ local function farmSlice(action, generation)
     while alive(generation) and os.clock() < endAt do
         local _, currentHumanoid, currentRoot = character()
         local now = os.clock()
+        -- A sprout farm must not bail for Mondo Chick: the planner ranks the
+        -- sprout ahead of bosses, so bailing here would livelock the session.
         if Config.AutoBosses and Config.AutoCombat and now>=nextBossScan then
             nextBossScan=now+0.5
             local mondo=liveMonster("Mondo Chick")
-            if mondo and (not API.BossPolicy.lock or API.BossPolicy.lock=="Mondo Chick") and API.BossPolicy:Ready("Mondo Chick") and API.CheckBossLevel("Mondo Chick",Cache:Get(),mondo) then return end
+            if not action.sprout and mondo and (not API.BossPolicy.lock or API.BossPolicy.lock=="Mondo Chick") and API.BossPolicy:Ready("Mondo Chick") and API.CheckBossLevel("Mondo Chick",Cache:Get(),mondo) then return end
         end
         if now>=nextBoostScan then
             nextBoostScan=now+1
@@ -8428,6 +8435,12 @@ function API.RunSelfTests()
     runtime.LastSproutFarmAt = os.clock() - Config.SproutMaxGapSeconds - 1
     local overdueSproutPlan = API.Plan(sproutSnap)
     assert(overdueSproutPlan.kind == "Farm" and overdueSproutPlan.field == "EXASproutTestField" and overdueSproutPlan.sprout == true)
+    local fullSproutSnap = snapshot()
+    fullSproutSnap.fields = sproutSnap.fields
+    fullSproutSnap.pollen = fullSproutSnap.capacity * 0.95
+    local fullSproutPlan = API.Plan(fullSproutSnap)
+    assert(fullSproutPlan.kind == "Convert", "Full backpack must convert before an active sprout, got " .. tostring(fullSproutPlan.kind))
+    table.insert(tests, "A full backpack converts first instead of livelocking on an active sprout")
     fakeSprout:Destroy()
     fakeSpot:Destroy()
     sproutZone:Destroy()
