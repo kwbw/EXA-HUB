@@ -1,5 +1,5 @@
 -- Built by Olivia — https://discord.gg/ojailbreaks
--- EXA Kaitun 0.41.0 / Real / self-contained manual launcher.
+-- EXA Kaitun 0.42.0 / Real / self-contained manual launcher.
 assert(game.PlaceId==1537690962,"Open Bee Swarm Simulator first")
 assert(type(getreg)=="function" and type(setfenv)=="function","Real environment functions unavailable")
 local lifecycle=...
@@ -137,6 +137,8 @@ local Config = {
     BeesmasOnlyGingerbread = true,
     BeesmasOnlyToys = true,
     BeesmasOnlyFestiveBean = true,
+    BeesmasOnlyMobs = true,
+    BeesmasOnlyPlanter = true,
     MemoryMatchHoneyReserve = 7750000,
     EventSprouts = true,
     EventPuffshrooms = true,
@@ -370,7 +372,8 @@ local runtime = {
         toysUsed = 0, last = nil, PresentBackoff = 0 },
     BeesmasOnly = { message = "Ready", tokens = 0, snowflakes = 0, gingerbread = 0,
         sweeps = 0, skipped = 0, festiveUses = 0, toysUsed = 0, lastToy = nil, lastToken = nil,
-        FestiveBackoff = 0 },
+        FestiveBackoff = 0, mobsKilled = 0, lastMob = nil, planterStock = 0, planterGrowth = nil,
+        planted = 0, harvests = 0, PlanterBackoff = 0 },
     BloomState = nil, BloomFailures = setmetatable({}, { __mode = "k" }),
 }
 if env.BSS_KAITUN then
@@ -389,7 +392,7 @@ if env.BSS_KAITUN then
     runtime.PreviousLoot=old.Loot
     runtime.PreviousQuestBudget=old.QuestSupport and {gumdrops=old.QuestSupport.gumdrops,crafts=old.QuestSupport.crafts}
 end
-local API = { Config = Config, Guide = GUIDE, Version = "0.41.0" }
+local API = { Config = Config, Guide = GUIDE, Version = "0.42.0" }
 API.SaveConfig = saveOptions
 API.ConfigPath = optionsPath
 -- ITEM_POLICY_BEGIN
@@ -1526,6 +1529,21 @@ local function festiveBeanInfo(stats, now)
     return count, left, cooldown
 end
 
+local function festivePlanterInfo(stats)
+    local stock = tonumber(((stats and stats.Eggs) or {}).FestivePlanter) or 0
+    local growth = nil
+    local ok, lp = pcall(require, RS.LocalPlanters)
+    if ok and type(lp) == "table" and type(lp.CheckForNearbyHarvestablePlanters) == "function" then
+        local ch = player.Character
+        local root = ch and ch:FindFirstChild("HumanoidRootPart")
+        if root then
+            local okFind, owned = pcall(lp.CheckForNearbyHarvestablePlanters, root.Position, 10000)
+            if okFind and type(owned) == "table" then growth = tonumber(owned.GrowthPercent) end
+        end
+    end
+    return stock, growth
+end
+
 local function inspectBeesmas(stats, snap)
     local eggs = stats.Eggs or {}
     local now, deadline = beesmasNow(), beesmasDeadline()
@@ -1550,11 +1568,13 @@ local function inspectBeesmas(stats, snap)
     local affordable, cost = beesmasCost(entry, stats)
     local boxes, readyBoxes, readyToys = inspectXmasToys(stats, now)
     local festiveBean, festiveCooldown = festiveBeanInfo(stats, now)
+    local planterStock, planterGrowth = festivePlanterInfo(stats)
     return {
         active = active, now = now, deadline = deadline,
         present = present, tracker = tonumber(eggs.Xmas2026Tracker) or 0,
         snowflake = tonumber(eggs.Snowflake) or 0, gingerbreadBear = tonumber(eggs.GingerbreadBear) or 0,
         festiveBean = festiveBean, festiveCooldown = festiveCooldown,
+        festivePlanter = planterStock, festivePlanterGrowth = planterGrowth,
         given = given, remaining = remaining, givenCount = #given, total = total,
         giveOffers = offers, giftBoxes = boxes, readyBoxes = readyBoxes, readyToys = readyToys,
         presentKey = key, presentCost = cost,
@@ -5639,6 +5659,63 @@ local function sweepBeesmasOnly(generation, maxPickups, timeBudget, anchor, radi
     return visitedCount
 end
 
+local BEESMAS_ONLY_MOBS = {
+    { name = "Snowbear" },
+    { name = "Rhino Beetle" },
+    { name = "Mantis" },
+    { name = "Spider" },
+    { name = "Aphid" },
+    { name = "Armored Aphid" },
+    { name = "Diamond Aphid" },
+    { name = "Festive Nymph" },
+    { name = "Mondo Chick", boss = true },
+}
+
+local function beesmasOnlyMobLevelOk(target, snapshot)
+    local level = monsterLevel(target)
+    if level == math.huge then return true end
+    local maxLevel = 1
+    for _, cell in ipairs(snapshot and snapshot.cells or {}) do maxLevel = math.max(maxLevel, cell.level or 1) end
+    return level <= maxLevel + 1
+end
+
+local function beesmasOnlyMobTarget(snapshot)
+    if not (Config.BeesmasOnlyMobs and Config.BeesmasOnlySnowflakes and Config.AutoCombat) then return nil end
+    if os.clock() < (runtime.CombatBackoff or 0) then return nil end
+    local stats
+    for _, entry in ipairs(BEESMAS_ONLY_MOBS) do
+        local target = liveMonster(entry.name)
+        if target then
+            local hum = target:FindFirstChildOfClass("Humanoid")
+            local immune = target:FindFirstChild("Immune")
+            local usable = hum and hum.Health > 0 and not (immune and immune.Value)
+                and beesmasOnlyMobLevelOk(target, snapshot)
+            if usable then
+                if entry.boss then
+                    if API.BossPolicy:Ready(entry.name) then
+                        stats = stats or Cache:Get() or Cache:Update()
+                        if API.CheckBossLevel(entry.name, stats, target) then
+                            return { monster = entry.name, monsterTarget = target }
+                        end
+                    end
+                else
+                    return { monster = entry.name, monsterTarget = target }
+                end
+            end
+        end
+    end
+    stats = stats or Cache:Get() or Cache:Update()
+    for _, entry in ipairs(BEESMAS_ONLY_MOBS) do
+        if not entry.boss then
+            local spawner = readySpawner(entry.name, stats)
+            if spawner and beesmasOnlyMobLevelOk(spawner, snapshot) then
+                return { monster = entry.name, spawner = spawner }
+            end
+        end
+    end
+    return nil
+end
+
 local BEESMAS_ONLY_TOY_ORDER = {
     { name = "Snow Machine", snowflake = true },
     { name = "Snowbear", snowflake = true },
@@ -5661,12 +5738,11 @@ beesmasOnlyPlan = function(snapshot, options)
     end
     if not opts.skipCombat and Config.BeesmasOnlySnowflakes and Config.AutoCombat
         and os.clock() >= (runtime.CombatBackoff or 0) then
-        local snowbear = liveMonster("Snowbear")
-        local hum = snowbear and snowbear:FindFirstChildOfClass("Humanoid")
-        if snowbear and hum and hum.Health > 0 then
-            state.message = "Solo Navidad: derrotar Snowbear"
-            return { kind = "Combat", monster = "Snowbear", monsterTarget = snowbear, xmasOnly = true,
-                reason = "Solo Navidad: Snowbear suelta Snowflakes" }
+        local mob = beesmasOnlyMobTarget(snapshot)
+        if mob then
+            state.message = "Solo Navidad: derrotar " .. tostring(mob.monster)
+            return { kind = "Combat", monster = mob.monster, monsterTarget = mob.monsterTarget, xmasOnly = true,
+                reason = "Solo Navidad: " .. tostring(mob.monster) .. " suelta Snowflakes" }
         end
     end
     if not opts.skipSprout then
@@ -5698,6 +5774,33 @@ beesmasOnlyPlan = function(snapshot, options)
         end
     end
     local b = snapshot and snapshot.beesmas
+    local planterNote = nil
+    local planterStock = type(b) == "table" and (tonumber(b.festivePlanter) or 0) or 0
+    local planterGrowth = type(b) == "table" and tonumber(b.festivePlanterGrowth) or nil
+    state.planterStock, state.planterGrowth = planterStock, planterGrowth
+    if Config.BeesmasOnlyPlanter and type(b) == "table" and os.clock() >= (state.PlanterBackoff or 0) then
+        if planterGrowth and planterGrowth >= 1 then
+            state.message = "Solo Navidad: cosechar Festive Planter"
+            return { kind = "BeesmasPlanter", mode = "harvest", xmasOnly = true, beesmasPlanter = true,
+                reason = "Solo Navidad: Festive Planter maduro" }
+        elseif not planterGrowth and planterStock > 0 then
+            local field = nil
+            local zones = workspace:FindFirstChild("FlowerZones")
+            if snapshot and snapshot.currentZone and zones then
+                local current = zones:FindFirstChild(snapshot.currentZone)
+                if current and current:IsA("BasePart") then field = snapshot.currentZone end
+            end
+            if not field and snapshot then field = selectField(snapshot, {}) end
+            if field then
+                state.message = "Solo Navidad: plantar Festive Planter en " .. tostring(field)
+                return { kind = "BeesmasPlanter", mode = "plant", field = field, xmasOnly = true, beesmasPlanter = true,
+                    reason = "Solo Navidad: plantar Festive Planter (" .. tostring(planterStock) .. ")" }
+            end
+            planterNote = "Solo Navidad: Festive Planter en stock; sin campo accesible"
+        elseif planterGrowth and planterGrowth < 1 then
+            planterNote = "Solo Navidad: Festive Planter creciendo (" .. tostring(math.floor(planterGrowth * 100)) .. "%)"
+        end
+    end
     if Config.BeesmasOnlyToys and type(b) == "table" then
         local ready = {}
         for _, toy in ipairs(b.readyToys or {}) do ready[toy.name] = toy end
@@ -5730,7 +5833,7 @@ beesmasOnlyPlan = function(snapshot, options)
         end
         state.message = "Solo Navidad: Festive Bean lista; sin campo accesible"
     end
-    state.message = "Solo Navidad: esperando Snowflakes / Gingerbread / juguetes"
+    state.message = planterNote or "Solo Navidad: esperando Snowflakes / Gingerbread / juguetes"
     return { kind = "BeesmasWait", reason = state.message }
 end
 
@@ -7159,6 +7262,143 @@ do
         return false
     end
 
+    -- Exclusive Beesmas mode: Festive Planter. Plant with
+    -- EggTypes.Get("FestivePlanter").PlayerActive:ClientActivate() and harvest
+    -- a mature owned planter through LocalPlanters.PromptCollect.
+    function API.RunBeesmasPlanter(action, generation)
+        local state = runtime.BeesmasOnly
+        local okLp, lp = pcall(require, RS.LocalPlanters)
+        if not (okLp and type(lp) == "table") then
+            state.message = "LocalPlanters no disponible"
+            state.PlanterBackoff = os.clock() + 120
+            return false
+        end
+        local function ownedPlanter()
+            local ch = player.Character
+            local root = ch and ch:FindFirstChild("HumanoidRootPart")
+            if not root then return nil end
+            local okFind, owned = pcall(lp.CheckForNearbyHarvestablePlanters, root.Position, 10000)
+            if okFind and type(owned) == "table" then return owned end
+            return nil
+        end
+        local stats = Cache:Update() or {}
+        if action.mode == "harvest" then
+            local owned = ownedPlanter()
+            if not owned then
+                state.PlanterBackoff = os.clock() + 30
+                state.message = "Festive Planter ya no esta en el mapa"
+                runtime.SnapshotAt = 0
+                return false
+            end
+            if (tonumber(owned.GrowthPercent) or 0) < 1 then
+                state.PlanterBackoff = os.clock() + 60
+                state.message = "Festive Planter aun creciendo"
+                return false
+            end
+            local pos, actor, bulb = owned.Pos, owned.ActorID, owned.BulbPart
+            teleport(CFrame.new(pos + Vector3.new(0, 3, 0)), generation)
+            if not alive(generation) then return false end
+            local okCollect, problem = pcall(function() lp.PromptCollect(actor) end)
+            if not okCollect then
+                state.PlanterBackoff = os.clock() + 60
+                state.message = "PromptCollect fallo: " .. tostring(problem)
+                log("Beesmas", state.message)
+                return false
+            end
+            local deadline = os.clock() + 8
+            while alive(generation) and os.clock() < deadline do
+                if not bulb or not bulb.Parent then break end
+                waitFor(0.25, generation)
+            end
+            if alive(generation) and (not bulb or not bulb.Parent) then
+                state.harvests += 1
+                state.PlanterBackoff = 0
+                state.message = "Festive Planter cosechado (" .. tostring(state.harvests) .. ")"
+                runtime.SnapshotAt = 0
+                log("Beesmas", state.message)
+                sweepBeesmasOnly(generation, 8, 2.5, pos, 120)
+                return true
+            end
+            state.PlanterBackoff = os.clock() + 60
+            state.message = "Cosecha de Festive Planter sin confirmar"
+            log("Beesmas", state.message)
+            return false
+        end
+        local ownedBefore = ownedPlanter()
+        if ownedBefore then
+            state.PlanterBackoff = os.clock() + 30
+            state.message = "Ya hay un Festive Planter colocado"
+            return false
+        end
+        local stockBefore = tonumber((stats.Eggs or {}).FestivePlanter) or 0
+        if stockBefore <= 0 then
+            state.PlanterBackoff = os.clock() + 60
+            state.message = "Sin Festive Planter en inventario"
+            return false
+        end
+        local okDef, def = pcall(EggTypes.Get, "FestivePlanter")
+        local pa = okDef and type(def) == "table" and def.PlayerActive or nil
+        if type(pa) ~= "table" then
+            state.PlanterBackoff = os.clock() + 120
+            state.message = "Festive Planter PlayerActive no disponible"
+            return false
+        end
+        local okCan, can = pcall(function() return pa:CanActivate() end)
+        if not okCan or not can then
+            state.PlanterBackoff = os.clock() + 30
+            state.message = "Festive Planter no se puede activar"
+            runtime.SnapshotAt = 0
+            return false
+        end
+        local zones = workspace:FindFirstChild("FlowerZones")
+        local field = action.field and zones and zones:FindFirstChild(action.field) or nil
+        if not (field and field:IsA("BasePart")) then
+            field = nil
+            for _, part in ipairs(zones and zones:GetChildren() or {}) do
+                if part:IsA("BasePart") and part.Name:find("Field", 1, true)
+                    and not part.Name:find("Brick", 1, true) then field = part break end
+            end
+        end
+        assert(field, "Campo para Festive Planter no disponible")
+        local _, _, root = character()
+        if not inside(field, root.Position) then
+            teleport(field.CFrame + Vector3.new(0, field.Size.Y / 2 + 3, 0), generation)
+        end
+        if not alive(generation) then return false end
+        local _, _, arrived = character()
+        assert(inside(field, arrived.Position), "Position correction: campo de Festive Planter no verificado")
+        local okAct, problem = pcall(function() pa:ClientActivate() end)
+        if not okAct then
+            state.PlanterBackoff = os.clock() + 60
+            state.message = "Festive Planter fallo: " .. tostring(problem)
+            log("Beesmas", state.message)
+            return false
+        end
+        local deadline = os.clock() + 12
+        local placed, stockAfter = nil, stockBefore
+        while alive(generation) and os.clock() < deadline do
+            waitFor(0.3, generation)
+            placed = ownedPlanter()
+            local after = Cache:Update() or {}
+            stockAfter = tonumber((after.Eggs or {}).FestivePlanter) or 0
+            if placed or stockAfter < stockBefore then break end
+        end
+        if alive(generation) and (placed or stockAfter < stockBefore) then
+            state.planted += 1
+            state.PlanterBackoff = 0
+            state.planterStock = stockAfter
+            state.message = placed and ("Festive Planter plantado (" .. tostring(state.planted) .. ")")
+                or "Festive Planter activado; placement pending"
+            runtime.SnapshotAt = 0
+            log("Beesmas", state.message)
+            return true
+        end
+        state.PlanterBackoff = os.clock() + 120
+        state.message = "Festive Planter sin confirmar"
+        log("Beesmas", state.message)
+        return false
+    end
+
     local PREFERRED_BLOOM_FIELDS = {
         Pink = { ["Strawberry Field"] = true, ["Sunflower Field"] = true, ["Coconut Field"] = true },
     }
@@ -8252,6 +8492,10 @@ local function combat(action, generation)
         runtime.MonstersKilled += after - before
         runtime.MonsterLast = monsterType
         runtime.CombatBackoff = 0
+        if Config.BeesmasOnly then
+            runtime.BeesmasOnly.mobsKilled += after - before
+            runtime.BeesmasOnly.lastMob = monsterType
+        end
         log("Combat", monsterType .. " derrotado (" .. tostring(after - before) .. ")")
         -- Kill drops (honey, treats, eggs, event tokens) land as a pile at the
         -- corpse and linger only briefly. Sweep the pile now instead of walking
@@ -8274,6 +8518,18 @@ local function combat(action, generation)
                 local ok,err=pcall(function() drainEventLoot(zone,generation) end)
                 if not ok then table.insert(runtime.Errors,{at=os.time(),message="Monster loot: "..tostring(err)}) end
             end
+        end
+    end
+    if Config.BeesmasOnly and Config.BeesmasOnlySnowflakes and Config.BeesmasOnlyMobs and alive(generation)
+        and (after>before or disappeared) and not lowHealth then
+        local center = lootPosition or lastBodyPos or spawnPos
+        if not center then
+            local body = target and (target.PrimaryPart or target:FindFirstChild("HumanoidRootPart"))
+            center = body and body.Position or nil
+        end
+        if center then
+            local ok, err = pcall(function() sweepBeesmasOnly(generation, 10, 3, center, 150) end)
+            if not ok then table.insert(runtime.Errors, { at = os.time(), message = "Beesmas loot: " .. tostring(err) }) end
         end
     end
     return after > before
@@ -8462,6 +8718,8 @@ function API.GetStatus()
             gingerbread = Config.BeesmasOnlyGingerbread,
             toys = Config.BeesmasOnlyToys,
             festiveBean = Config.BeesmasOnlyFestiveBean,
+            mobs = Config.BeesmasOnlyMobs,
+            planter = Config.BeesmasOnlyPlanter,
             tokens = runtime.BeesmasOnly.tokens,
             snowflakeTokens = runtime.BeesmasOnly.snowflakes,
             gingerbreadTokens = runtime.BeesmasOnly.gingerbread,
@@ -8472,6 +8730,12 @@ function API.GetStatus()
             toysUsed = runtime.BeesmasOnly.toysUsed,
             lastToy = runtime.BeesmasOnly.lastToy,
             lastToken = runtime.BeesmasOnly.lastToken,
+            mobsKilled = runtime.BeesmasOnly.mobsKilled,
+            lastMob = runtime.BeesmasOnly.lastMob,
+            planterStock = runtime.BeesmasOnly.planterStock,
+            planterGrowth = runtime.BeesmasOnly.planterGrowth,
+            planted = runtime.BeesmasOnly.planted,
+            harvests = runtime.BeesmasOnly.harvests,
             state = runtime.BeesmasOnly,
         },
         beesmasQuests = (function()
@@ -8609,6 +8873,7 @@ function API.Step()
                 runtime.BeesmasOnly.message = "Usado " .. tostring(action.name)
             end
         elseif action.kind == "UseFestiveBean" then API.UseFestiveBean(action,generation)
+        elseif action.kind == "BeesmasPlanter" then API.RunBeesmasPlanter(action,generation)
         elseif action.kind == "BeesmasTokens" then sweepBeesmasOnly(generation)
         elseif action.kind == "GivePresent" then API.GiveBeesmasPresent(action,generation)
         elseif action.kind == "BuyPresent" then API.BuyBeesmasPresent(action,generation)
@@ -8894,7 +9159,7 @@ function API.SetOption(name, value)
 end
 
 function API.RunSelfTests()
-    local saved, keys = {}, { "AutoConvert", "AutoQuest", "AutoFarm", "AutoTokens", "AutoFeedBasicTreats", "AutoBeesmas", "BeesmasBuyPresent", "BeesmasGiftBoxes", "BeesmasToys", "BeesmasOnly", "BeesmasOnlySnowflakes", "BeesmasOnlyGingerbread", "BeesmasOnlyToys", "BeesmasOnlyFestiveBean", "FocusNPC", "TreatBudget", "AutoCodes", "AutoEggs", "AutoCombat", "AutoBosses", "AutoSprouts", "AutoEvents", "EventSprouts", "SproutMaxGapSeconds", "SproutMaxFarmSeconds", "CraftUseRoyalJelly", "AutoDispensers", "AutoMemoryMatch" }
+    local saved, keys = {}, { "AutoConvert", "AutoQuest", "AutoFarm", "AutoTokens", "AutoFeedBasicTreats", "AutoBeesmas", "BeesmasBuyPresent", "BeesmasGiftBoxes", "BeesmasToys", "BeesmasOnly", "BeesmasOnlySnowflakes", "BeesmasOnlyGingerbread", "BeesmasOnlyToys", "BeesmasOnlyFestiveBean", "BeesmasOnlyMobs", "BeesmasOnlyPlanter", "FocusNPC", "TreatBudget", "AutoCodes", "AutoEggs", "AutoCombat", "AutoBosses", "AutoSprouts", "AutoEvents", "EventSprouts", "SproutMaxGapSeconds", "SproutMaxFarmSeconds", "CraftUseRoyalJelly", "AutoDispensers", "AutoMemoryMatch" }
     for _, key in ipairs(keys) do saved[key] = Config[key] end
     local hiddenDecals, hiddenSproutParts, testCleanup = {}, {}, {}
     local toyBackoffNames = { "Snow Machine", "Gingerbread House", "Snowbear" }
@@ -8902,6 +9167,7 @@ function API.RunSelfTests()
     for _, name in ipairs(toyBackoffNames) do toyBackoffSaved[name] = runtime.ToyBackoff[name] end
     local combatBackoffSaved = runtime.CombatBackoff
     local beesmasOnlyMessageSaved = runtime.BeesmasOnly.message
+    local beesmasOnlyPlanterSaved = { stock = runtime.BeesmasOnly.planterStock, growth = runtime.BeesmasOnly.planterGrowth }
     local function hideLiveBeesmasState()
         local folder = workspace:FindFirstChild("Collectibles")
         for _, token in ipairs(folder and folder:GetChildren() or {}) do
@@ -8942,6 +9208,7 @@ function API.RunSelfTests()
     Config.BeesmasOnly = false
     Config.BeesmasOnlySnowflakes, Config.BeesmasOnlyGingerbread = true, true
     Config.BeesmasOnlyToys, Config.BeesmasOnlyFestiveBean = true, true
+    Config.BeesmasOnlyMobs, Config.BeesmasOnlyPlanter = true, true
     for _, name in ipairs(toyBackoffNames) do runtime.ToyBackoff[name] = 0 end
     runtime.CombatBackoff = 0
     local function run()
@@ -9523,7 +9790,8 @@ function API.RunSelfTests()
     local onlyPlan = API.Plan(onlySnap)
     local exclusiveKind = onlyPlan.kind == "BeesmasTokens" or onlyPlan.kind == "BeesmasWait"
         or (onlyPlan.kind == "Farm" and onlyPlan.xmasOnly == true)
-        or (onlyPlan.kind == "Combat" and onlyPlan.monster == "Snowbear" and onlyPlan.xmasOnly == true)
+        or (onlyPlan.kind == "Combat" and onlyPlan.xmasOnly == true)
+        or (onlyPlan.kind == "BeesmasPlanter" and onlyPlan.xmasOnly == true)
         or (onlyPlan.kind == "UseToy" and onlyPlan.xmasOnly == true)
         or (onlyPlan.kind == "Convert" and tostring(onlyPlan.reason):find("Solo Navidad", 1, true) ~= nil)
     assert(exclusiveKind, "Exclusive mode escaped with " .. tostring(onlyPlan.kind) .. ": " .. tostring(onlyPlan.reason))
@@ -9640,6 +9908,55 @@ function API.RunSelfTests()
     Config.BeesmasOnlySnowflakes = true
     table.insert(tests, "Exclusive Beesmas mode fights a live Snowbear only when Snowflakes are targeted")
 
+    -- 0.42.0: exclusive Snowflake mob hunting and Festive Planter.
+    fakeSnowbear:Destroy()
+    local fakeRhino = Instance.new("Model")
+    fakeRhino.Name = "EXARhino"
+    local rhTag = Instance.new("StringValue")
+    rhTag.Name, rhTag.Value, rhTag.Parent = "MonsterType", "Rhino Beetle", fakeRhino
+    local rhHum = Instance.new("Humanoid")
+    rhHum.MaxHealth, rhHum.Health, rhHum.Parent = 10, 10, fakeRhino
+    fakeRhino.Parent = workspace
+    table.insert(testCleanup, function() fakeRhino:Destroy() end)
+    runtime.CombatBackoff = 0
+    local mobSnap = snapshot()
+    mobSnap.beesmas = { readyToys = {}, readyBoxes = {}, festiveBean = 0, festiveCooldown = 0 }
+    local mobPlan = beesmasOnlyPlan(mobSnap, { skipTokens = true, skipSprout = true })
+    assert(mobPlan.kind == "Combat" and mobPlan.monsterTarget == fakeRhino and mobPlan.xmasOnly == true,
+        "Expected a live Rhino Beetle hunt, got " .. tostring(mobPlan.kind) .. "/" .. tostring(mobPlan.monster))
+    Config.BeesmasOnlyMobs = false
+    local noMobPlan = beesmasOnlyPlan(mobSnap, { skipTokens = true, skipSprout = true })
+    assert(noMobPlan.kind ~= "Combat", "Mobs toggle off must not schedule mob combat")
+    Config.BeesmasOnlyMobs = true
+    Config.BeesmasOnlySnowflakes = false
+    assert(beesmasOnlyPlan(mobSnap, { skipTokens = true, skipSprout = true }).kind ~= "Combat",
+        "Mob hunting requires the Snowflakes target")
+    Config.BeesmasOnlySnowflakes = true
+    table.insert(tests, "Exclusive Beesmas mode hunts Snowflake mobs only with the mobs and Snowflakes toggles on")
+
+    local planterSnap = snapshot()
+    planterSnap.currentZone = "Blue Flower Field"
+    planterSnap.beesmas = { readyToys = {}, readyBoxes = {}, festiveBean = 0, festiveCooldown = 0,
+        festivePlanter = 2, festivePlanterGrowth = nil }
+    local plantPlan = beesmasOnlyPlan(planterSnap, { skipTokens = true, skipCombat = true, skipSprout = true })
+    assert(plantPlan.kind == "BeesmasPlanter" and plantPlan.mode == "plant" and plantPlan.field ~= nil,
+        "Expected Festive Planter planting, got " .. tostring(plantPlan.kind))
+    planterSnap.beesmas.festivePlanter = 0
+    planterSnap.beesmas.festivePlanterGrowth = 0.4
+    local growingPlan = beesmasOnlyPlan(planterSnap, { skipTokens = true, skipCombat = true, skipSprout = true })
+    assert(growingPlan.kind == "BeesmasWait" and tostring(growingPlan.reason):find("creciendo", 1, true) ~= nil,
+        "Growing Festive Planter must wait, got " .. tostring(growingPlan.kind))
+    planterSnap.beesmas.festivePlanterGrowth = 1
+    local harvestPlan = beesmasOnlyPlan(planterSnap, { skipTokens = true, skipCombat = true, skipSprout = true })
+    assert(harvestPlan.kind == "BeesmasPlanter" and harvestPlan.mode == "harvest",
+        "Expected Festive Planter harvest, got " .. tostring(harvestPlan.kind))
+    Config.BeesmasOnlyPlanter = false
+    planterSnap.beesmas.festivePlanter = 2
+    planterSnap.beesmas.festivePlanterGrowth = nil
+    assert(beesmasOnlyPlan(planterSnap, { skipTokens = true, skipCombat = true, skipSprout = true }).kind == "BeesmasWait")
+    Config.BeesmasOnlyPlanter = true
+    table.insert(tests, "Exclusive Beesmas mode plants and harvests Festive Planter and respects its toggle")
+
     local toyModel = Instance.new("Model")
     toyModel.Name = "EXA Cooldown Toy"
     local cdValue = Instance.new("NumberValue")
@@ -9659,6 +9976,8 @@ function API.RunSelfTests()
     for name, value in pairs(toyBackoffSaved) do runtime.ToyBackoff[name] = value end
     runtime.CombatBackoff = combatBackoffSaved
     runtime.BeesmasOnly.message = beesmasOnlyMessageSaved
+    runtime.BeesmasOnly.planterStock = beesmasOnlyPlanterSaved.stock
+    runtime.BeesmasOnly.planterGrowth = beesmasOnlyPlanterSaved.growth
     for _, key in ipairs(keys) do Config[key] = saved[key] end
     runtime.TreatsSpent = spent
     runtime.CodesDone = codesDoneSaved
@@ -29303,9 +29622,12 @@ return function(api, kit, installLogo)
     toggle(xmasOnly, "BeesmasOnlyGingerbread", "Buscar galletas de jengibre")
     toggle(xmasOnly, "BeesmasOnlyToys", "Usar Snow Machine, Gingerbread House y Snowbear")
     toggle(xmasOnly, "BeesmasOnlyFestiveBean", "Usar Festive Bean cuando este lista")
+    toggle(xmasOnly, "BeesmasOnlyMobs", "Cazar bichos que sueltan copos (Snowbear, Rhino, Mantis, Spider, Aphids, Nymph, Mondo Chick)")
+    toggle(xmasOnly, "BeesmasOnlyPlanter", "Plantar y cosechar Festive Planter")
     xmasOnly:AddLabel("Exclusivo: no granjea polen, misiones, jefes ni loot generico.")
     xmasOnly:AddLabel("Barre todos los Collectibles y recoge solo los iconos elegidos.")
     xmasOnly:AddLabel("Farmea brotes activos para soltar su recompensa; usa Festive Bean y juguetes listos.")
+    xmasOnly:AddLabel("Bichos: vivos primero o spawners listos; jefes con la politica de jefes. Planter: planta con stock y cosecha maduro.")
     xmasOnly:AddLabel("Snowbear se invoca con su juguete y se derrota para soltar Snowflakes.")
     local xmasStatus = xmasTab:AddSection("Estado navideno", "Right")
     UI.Labels.Beesmas = xmasStatus:AddLabel("Beesmas: esperando datos")
@@ -29679,6 +30001,8 @@ return function(api, kit, installLogo)
                     .. " | Brotes: " .. tostring(o.sproutsPopped or 0)
                     .. " | Juguetes: " .. tostring(o.toysUsed or 0)
                     .. " | Festive Bean: " .. tostring(o.festiveUses or 0)
+                    .. " | Bichos: " .. tostring(o.mobsKilled or 0)
+                    .. " | Planter: " .. tostring(o.planted or 0) .. " plantados, " .. tostring(o.harvests or 0) .. " cosechados"
                 local st = o.state or {}
                 if st.message then text ..= "\n" .. escape(tostring(st.message)) end
             end
