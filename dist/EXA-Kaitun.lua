@@ -1,5 +1,5 @@
 -- Built by Olivia — https://discord.gg/ojailbreaks
--- EXA Kaitun 0.40.0 / Real / self-contained manual launcher.
+-- EXA Kaitun 0.41.0 / Real / self-contained manual launcher.
 assert(game.PlaceId==1537690962,"Open Bee Swarm Simulator first")
 assert(type(getreg)=="function" and type(setfenv)=="function","Real environment functions unavailable")
 local lifecycle=...
@@ -131,6 +131,12 @@ local Config = {
     BeesmasBuyPresent = true,
     BeesmasGiftBoxes = true,
     BeesmasToys = true,
+    -- Exclusive mode: only Snowflake / Gingerbread Bear tokens and their sources.
+    BeesmasOnly = false,
+    BeesmasOnlySnowflakes = true,
+    BeesmasOnlyGingerbread = true,
+    BeesmasOnlyToys = true,
+    BeesmasOnlyFestiveBean = true,
     MemoryMatchHoneyReserve = 7750000,
     EventSprouts = true,
     EventPuffshrooms = true,
@@ -362,6 +368,9 @@ local runtime = {
     ToyBackoff = {}, ToyState = { claimed = 0, message = "Ready", last = nil },
     Beesmas = { message = "Ready", presentBuys = 0, presentsGiven = 0, boxesOpened = 0,
         toysUsed = 0, last = nil, PresentBackoff = 0 },
+    BeesmasOnly = { message = "Ready", tokens = 0, snowflakes = 0, gingerbread = 0,
+        sweeps = 0, skipped = 0, festiveUses = 0, toysUsed = 0, lastToy = nil, lastToken = nil,
+        FestiveBackoff = 0 },
     BloomState = nil, BloomFailures = setmetatable({}, { __mode = "k" }),
 }
 if env.BSS_KAITUN then
@@ -380,7 +389,7 @@ if env.BSS_KAITUN then
     runtime.PreviousLoot=old.Loot
     runtime.PreviousQuestBudget=old.QuestSupport and {gumdrops=old.QuestSupport.gumdrops,crafts=old.QuestSupport.crafts}
 end
-local API = { Config = Config, Guide = GUIDE, Version = "0.40.0" }
+local API = { Config = Config, Guide = GUIDE, Version = "0.41.0" }
 API.SaveConfig = saveOptions
 API.ConfigPath = optionsPath
 -- ITEM_POLICY_BEGIN
@@ -1388,11 +1397,37 @@ local function beesmasCost(entry, stats)
     return affordable, parts
 end
 
+-- Same cooldown math the client's Activatables.Toys uses: ToyTimes is wall
+-- time (OsTime) and PlaytimeCooldown compares total playtime against
+-- ToyPlaytimes. Comparing either against os.clock() hid ready toys or blocked
+-- valid ones.
+local function toyCooldownLeft(model, stats, wallNow)
+    stats = stats or {}
+    local device = tonumber((stats.ToyTimes or {})[model.Name]) or 0
+    local cooldownValue = model:FindFirstChild("Cooldown")
+    local cooldown = cooldownValue and tonumber(cooldownValue.Value) or 0
+    if device > 0 and cooldown > 0 then
+        local left = device + cooldown - (tonumber(wallNow) or beesmasNow())
+        if left > 0 then return left end
+    end
+    local playtimeValue = model:FindFirstChild("PlaytimeCooldown")
+    local playtime = playtimeValue and tonumber(playtimeValue.Value) or 0
+    if playtime > 0 then
+        local lastPlaytime = tonumber((stats.ToyPlaytimes or {})[model.Name]) or 0
+        local ok, total = pcall(function() return require(RS.StatTools).GetTotalPlaytime(stats, true) end)
+        if ok and type(total) == "number" then
+            local left = lastPlaytime + playtime - total
+            if left > 0 then return left end
+        end
+    end
+    return 0
+end
+
 local function inspectXmasToys(stats, now)
     local boxes, readyBoxes, readyToys = {}, {}, {}
     local folder = workspace:FindFirstChild("Toys")
     if not folder then return boxes, readyBoxes, readyToys end
-    local bounds, clock = os.clock(), tonumber(now) or beesmasNow()
+    local bounds, clock, wall = 0, os.clock(), math.floor(tonumber(now) or beesmasNow())
     for _, model in ipairs(folder:GetChildren()) do
         bounds += 1
         if bounds > 300 then break end
@@ -1409,10 +1444,7 @@ local function inspectXmasToys(stats, now)
                     if type(req) == "table" then reqOK = reqsPass(stats, req)
                     elseif type(req) ~= "nil" then reqOK = false end
                 end
-                local cooldownValue = model:FindFirstChild("Cooldown")
-                local cooldown = cooldownValue and tonumber(cooldownValue.Value) or 0
-                local last = tonumber((stats.ToyTimes or {})[model.Name]) or 0
-                local left = last > 0 and cooldown > 0 and math.max(0, last + cooldown - clock) or 0
+                local left = toyCooldownLeft(model, stats, wall)
                 local decoValue = model:FindFirstChild("DecoCount")
                 local isGiftBox = model:FindFirstChild("PresentRewards") ~= nil and decoValue ~= nil
                 local isBeesmasFlag = model:FindFirstChild("IsBeesmasToy")
@@ -1478,6 +1510,22 @@ local function beesmasGiveInfo(name, stats)
     return nil
 end
 
+local function festiveBeanInfo(stats, now)
+    local count = tonumber(((stats and stats.Eggs) or {}).FestiveBean) or 0
+    local cooldown = 7200
+    local ok, def = pcall(EggTypes.Get, "FestiveBean")
+    if ok and type(def) == "table" then
+        if type(def.PlayerActive) == "table" and tonumber(def.PlayerActive.Cooldown) then
+            cooldown = tonumber(def.PlayerActive.Cooldown)
+        end
+        cooldown = tonumber(def.UseCooldown) or cooldown
+    end
+    local last = tonumber(((stats and stats.PlayerActiveTimes) or {})["Festive Bean"]) or 0
+    local wall = tonumber(now) or beesmasNow()
+    local left = last > 0 and cooldown > 0 and math.max(0, last + cooldown - wall) or 0
+    return count, left, cooldown
+end
+
 local function inspectBeesmas(stats, snap)
     local eggs = stats.Eggs or {}
     local now, deadline = beesmasNow(), beesmasDeadline()
@@ -1501,10 +1549,12 @@ local function inspectBeesmas(stats, snap)
     local entry, key = beesmasCatalogEntry()
     local affordable, cost = beesmasCost(entry, stats)
     local boxes, readyBoxes, readyToys = inspectXmasToys(stats, now)
+    local festiveBean, festiveCooldown = festiveBeanInfo(stats, now)
     return {
         active = active, now = now, deadline = deadline,
         present = present, tracker = tonumber(eggs.Xmas2026Tracker) or 0,
         snowflake = tonumber(eggs.Snowflake) or 0, gingerbreadBear = tonumber(eggs.GingerbreadBear) or 0,
+        festiveBean = festiveBean, festiveCooldown = festiveCooldown,
         given = given, remaining = remaining, givenCount = #given, total = total,
         giveOffers = offers, giftBoxes = boxes, readyBoxes = readyBoxes, readyToys = readyToys,
         presentKey = key, presentCost = cost,
@@ -1699,6 +1749,7 @@ end
 local activeSprout
 local eventAction
 local bossAction
+local beesmasOnlyPlan
 local function sproutEnabled()
     -- EventSprouts only gates the in-field event scanner. The direct sprout
     -- priority and gap cap follow AutoSprouts so a 3-minute cap cannot be
@@ -1727,7 +1778,7 @@ local function settleSproutEnd()
     runtime.SproutName = nil
     if fieldName then
         runtime.SproutsPopped += 1
-        if Config.AutoTokens and API.QueueLoot then
+        if Config.AutoTokens and API.QueueLoot and not Config.BeesmasOnly then
             local job = API.QueueLoot(fieldName, position, 75, "Sprout: " .. tostring(name))
             if job then job.sproutLoot = true end
             runtime.PendingLoot = job
@@ -3328,6 +3379,9 @@ function API.Plan(snapshot)
     settleSproutEnd()
     if snapshot.health and snapshot.maxHealth and snapshot.health < snapshot.maxHealth * 0.55 then
         return { kind = "Recover", reason = "Recover health at the hive" }, blocked
+    end
+    if Config.BeesmasOnly and beesmasOnlyPlan then
+        return beesmasOnlyPlan(snapshot), blocked
     end
     -- A sprout's own reward pile outranks a new sprout, conversion and every
     -- quest action: drops expire quickly once the sprout pops.
@@ -5136,6 +5190,25 @@ local function tokenIcon(part)
     return decal and decal.Texture or nil
 end
 
+-- Snowflake and Gingerbread Bear share their icons between the token and the
+-- EggTypes definition; AgedGingerbreadBear uses the same cookie icon.
+local BEESMAS_ONLY_ICONS = {
+    Snowflake = "rbxassetid://6087969886",
+    Gingerbread = "rbxassetid://6077173317",
+}
+local function beesmasTokenKind(part)
+    local icon = tokenIcon(part)
+    if icon == BEESMAS_ONLY_ICONS.Snowflake then return "Snowflake" end
+    if icon == BEESMAS_ONLY_ICONS.Gingerbread then return "Gingerbread" end
+    return nil
+end
+local function beesmasTokenWanted(part)
+    local kind = beesmasTokenKind(part)
+    if kind == "Snowflake" then return Config.BeesmasOnlySnowflakes end
+    if kind == "Gingerbread" then return Config.BeesmasOnlyGingerbread end
+    return false
+end
+
 local function tokenName(part)
     local icon=tokenIcon(part) or ""
     return API.TabbyTokens:Name(icon) or runtime.TokenDefinitions[icon] or runtime.TokenLedger[icon]
@@ -5246,7 +5319,8 @@ local function pickToken(field, position, ignore, anchor, anchorRadius, candidat
     API.Performance.tokenCandidates+=#candidates
     for _, v in ipairs(candidates) do
         if (not runtime.TabbyOnlyToken or runtime.TabbyOnlyToken==v) and not (ignore and ignore[v]) and not (API.Loot and API.Loot.confirmed[v])
-            and (not runtime.ActiveLootJob or runtime.ActiveLootJob.targets[v] or API.TabbyTokens:Rank(tokenName(v))>0) and API.IsLootAvailable(v) then
+            and (not runtime.ActiveLootJob or runtime.ActiveLootJob.targets[v] or API.TabbyTokens:Rank(tokenName(v))>0)
+            and (not Config.BeesmasOnly or beesmasTokenWanted(v)) and API.IsLootAvailable(v) then
             local pos=v.Position
             local delta=position-pos
             local d2=delta:Dot(delta)
@@ -5429,6 +5503,235 @@ end
 
 local function collectToken(field, generation, anchor, anchorRadius)
     return sweepTokens(field, generation, false, 2, anchor, anchorRadius)
+end
+
+-- Exclusive Beesmas mode: scan the whole Collectibles folder for target icons
+-- only. No field bound, no rarity ranking, no generic loot queue.
+local function beesmasOnlyCandidates(anchor, radius)
+    local folder = workspace:FindFirstChild("Collectibles")
+    if not folder then return {} end
+    local list, scanned = {}, 0
+    for _, token in ipairs(folder:GetChildren()) do
+        scanned += 1
+        if scanned > 512 then break end
+        if not (API.Loot and API.Loot.confirmed[token])
+            and (not anchor or (token.Position - anchor).Magnitude <= radius)
+            and beesmasTokenWanted(token) and API.IsLootAvailable(token) then
+            list[#list + 1] = token
+        end
+    end
+    return list
+end
+
+local function pickBeesmasOnlyToken(anchor, ignore, candidates)
+    local token, best
+    for _, candidate in ipairs(candidates) do
+        if not (ignore and ignore[candidate]) and beesmasTokenWanted(candidate) and API.IsLootAvailable(candidate) then
+            local score = (candidate.Transparency > 0.05 and 1000 or 0) - flatDistance(candidate.Position, anchor)
+            if not best or score > best then token, best = candidate, score end
+        end
+    end
+    return token
+end
+
+local function sweepBeesmasOnly(generation, maxPickups, timeBudget, anchor, radius)
+    local char, hum, root = character()
+    if not root then return 0 end
+    local origin = root.CFrame
+    local visited, attempts = {}, {}
+    local visitedCount, startedAt = 0, os.clock()
+    local limit = maxPickups or 24
+    local budget = timeBudget or 10
+    local pickupDwell = math.max(0.08, math.min(Config.TokenDwell, 0.22))
+    local state = runtime.BeesmasOnly
+    local candidates, candidatesAt = {}, -math.huge
+    state.sweeps += 1
+    while visitedCount < limit and os.clock() - startedAt < budget do
+        if not alive(generation) or hum.Health <= 0 or player.Character ~= char or not root.Parent then break end
+        if hum.Health < hum.MaxHealth * 0.55 then break end
+        if os.clock() - candidatesAt >= 0.25 then
+            candidates = beesmasOnlyCandidates(anchor, radius)
+            candidatesAt = os.clock()
+        end
+        local token = pickBeesmasOnlyToken(root.Position, visited, candidates)
+        if not token then break end
+        if Config.DodgeMobs and API.TokenPickupThreat(token.Position, hum.Health / math.max(1, hum.MaxHealth)) then
+            visited[token] = true
+            state.skipped += 1
+            continue
+        end
+        local kind = beesmasTokenKind(token)
+        attempts[token] = (attempts[token] or 0) + 1
+        local beforeStats = Cache:Get() or {}
+        local beforeTotals = {}
+        for name, value in pairs((beforeStats.Totals or {}).Collectibles or {}) do beforeTotals[name] = value end
+        local beforeEggs = {}
+        for name, value in pairs(beforeStats.Eggs or {}) do beforeEggs[name] = value end
+        local beforeAll = tonumber((beforeStats.Totals or {}).Collectibles and beforeStats.Totals.Collectibles.All) or 0
+        runtime.TokenVisits += 1
+        runtime.TokenName = tokenName(token) or kind
+        local ok, problem = pcall(function()
+            teleport(CFrame.new(token.Position + Vector3.new(0, 1.5, 0)) * origin.Rotation, generation, 0.06)
+            local untilTime = os.clock() + pickupDwell
+            while alive(generation) and token.Parent and os.clock() < untilTime do
+                local currentStats = Cache:Get() or {}
+                local total = tonumber(currentStats.Totals and currentStats.Totals.Collectibles and currentStats.Totals.Collectibles.All) or 0
+                if total > beforeAll then break end
+                task.wait(0.02)
+            end
+        end)
+        if not ok then
+            if alive(generation) and player.Character == char and root.Parent and hum.Health > 0 then
+                pcall(function()
+                    root.CFrame = origin
+                    root.AssemblyLinearVelocity = Vector3.zero
+                    hum:MoveTo(origin.Position)
+                end)
+            end
+            error(problem)
+        end
+        visitedCount += 1
+        local afterStats = Cache:Update() or {}
+        local afterCollectibles = (afterStats.Totals or {}).Collectibles or {}
+        local afterEggs = afterStats.Eggs or {}
+        local gained = math.max(0, (tonumber(afterCollectibles.All) or 0) - beforeAll)
+        local confirmed = gained > 0
+        if gained > 0 then runtime.TokenCredits += gained end
+        if (tonumber(afterEggs.Snowflake) or 0) > (tonumber(beforeEggs.Snowflake) or 0)
+            or (tonumber(afterCollectibles.Snowflake) or 0) > (tonumber(beforeTotals.Snowflake) or 0) then
+            confirmed = true
+        end
+        if (tonumber(afterEggs.GingerbreadBear) or 0) > (tonumber(beforeEggs.GingerbreadBear) or 0)
+            or (tonumber(afterEggs.AgedGingerbreadBear) or 0) > (tonumber(beforeEggs.AgedGingerbreadBear) or 0)
+            or (tonumber(afterCollectibles.GingerbreadBear) or 0) > (tonumber(beforeTotals.GingerbreadBear) or 0)
+            or (tonumber(afterCollectibles.AgedGingerbreadBear) or 0) > (tonumber(beforeTotals.AgedGingerbreadBear) or 0) then
+            confirmed = true
+        end
+        if confirmed and API.Loot then API.Loot:Credit(token) end
+        if API.Policy.RetryPickup(confirmed, API.IsLootAvailable(token), 90, attempts[token]) then
+            runtime.TokenRetries = (runtime.TokenRetries or 0) + 1
+            if not waitFor(0.08, generation) then break end
+        else
+            visited[token] = true
+            if confirmed then
+                state.tokens += 1
+                state.lastToken = kind
+                if kind == "Snowflake" then state.snowflakes += 1
+                elseif kind == "Gingerbread" then state.gingerbread += 1 end
+                state.message = "Recolectando: " .. tostring(kind) .. " (" .. tostring(state.tokens) .. ")"
+            else
+                runtime.TokenUnverified = (runtime.TokenUnverified or 0) + 1
+                runtime.TokenPickupState = "Pickup not confirmed"
+            end
+        end
+    end
+    if visitedCount > 0 then
+        if alive(generation) and player.Character == char and root.Parent and hum.Health > 0
+            and (not Config.DodgeMobs or not API.TokenPickupThreat(origin.Position, hum.Health / math.max(1, hum.MaxHealth))) then
+            pcall(function()
+                root.CFrame = origin
+                root.AssemblyLinearVelocity = Vector3.zero
+                hum:MoveTo(origin.Position)
+            end)
+        end
+        log("Beesmas", "Solo Navidad: " .. tostring(visitedCount) .. " tokens intentados")
+    end
+    return visitedCount
+end
+
+local BEESMAS_ONLY_TOY_ORDER = {
+    { name = "Snow Machine", snowflake = true },
+    { name = "Snowbear", snowflake = true },
+    { name = "Gingerbread House", gingerbread = true },
+}
+
+beesmasOnlyPlan = function(snapshot, options)
+    local opts = options or {}
+    local state = runtime.BeesmasOnly
+    local targets = {}
+    if Config.BeesmasOnlySnowflakes then targets[#targets + 1] = "Snowflake" end
+    if Config.BeesmasOnlyGingerbread then targets[#targets + 1] = "Gingerbread Bear" end
+    if #targets == 0 then
+        state.message = "Solo Navidad: activa Snowflake o Gingerbread Bear"
+        return { kind = "BeesmasWait", reason = state.message }
+    end
+    if not opts.skipTokens and #beesmasOnlyCandidates() > 0 then
+        state.message = "Recolectando tokens de " .. table.concat(targets, " / ")
+        return { kind = "BeesmasTokens", reason = "Solo Navidad: " .. table.concat(targets, " / ") }
+    end
+    if not opts.skipCombat and Config.BeesmasOnlySnowflakes and Config.AutoCombat
+        and os.clock() >= (runtime.CombatBackoff or 0) then
+        local snowbear = liveMonster("Snowbear")
+        local hum = snowbear and snowbear:FindFirstChildOfClass("Humanoid")
+        if snowbear and hum and hum.Health > 0 then
+            state.message = "Solo Navidad: derrotar Snowbear"
+            return { kind = "Combat", monster = "Snowbear", monsterTarget = snowbear, xmasOnly = true,
+                reason = "Solo Navidad: Snowbear suelta Snowflakes" }
+        end
+    end
+    if not opts.skipSprout then
+        local accessible = {}
+        for _, f in ipairs(snapshot and snapshot.fields or {}) do accessible[f.name] = true end
+        local sprout, sproutBodyPart, sproutField = activeSprout(accessible)
+        local backpackFull = (snapshot and (snapshot.capacity or 0) <= 0)
+            or (snapshot and (snapshot.pollen or 0) >= (snapshot.capacity or 0) * Config.ConvertAt)
+        if sprout and sproutBodyPart and sproutField then
+            local expired = runtime.LastSprout == sprout and sproutFarmExpired()
+            if expired then
+                runtime.IgnoredSprouts[sprout] = true
+                runtime.SproutsAbandoned += 1
+                runtime.LastSprout, runtime.LastSproutField, runtime.LastSproutPos = nil, nil, nil
+                runtime.LastSproutName, runtime.LastSproutFarmStartedAt = nil, nil
+                runtime.SproutName = nil
+                state.message = "Solo Navidad: limite de brote alcanzado"
+            elseif backpackFull then
+                if Config.AutoConvert then
+                    state.message = "Solo Navidad: convertir antes del brote"
+                    return { kind = "Convert", reason = "Solo Navidad: mochila llena antes del brote" }
+                end
+                state.message = "Solo Navidad: mochila llena; activa AutoConvert"
+            else
+                state.message = "Solo Navidad: brote en " .. sproutField
+                return { kind = "Farm", field = sproutField, sprout = true, xmasOnly = true,
+                    reason = "Solo Navidad: brote en " .. sproutField }
+            end
+        end
+    end
+    local b = snapshot and snapshot.beesmas
+    if Config.BeesmasOnlyToys and type(b) == "table" then
+        local ready = {}
+        for _, toy in ipairs(b.readyToys or {}) do ready[toy.name] = toy end
+        for _, entry in ipairs(BEESMAS_ONLY_TOY_ORDER) do
+            local wanted = (entry.snowflake and Config.BeesmasOnlySnowflakes)
+                or (entry.gingerbread and Config.BeesmasOnlyGingerbread)
+            if wanted and ready[entry.name] and (runtime.ToyBackoff[entry.name] or 0) <= os.clock() then
+                if entry.name ~= "Snowbear" or (Config.AutoCombat and not liveMonster("Snowbear")) then
+                    state.message = "Solo Navidad: usar " .. entry.name
+                    return { kind = "UseToy", name = entry.name, beesmasToy = true, xmasOnly = true,
+                        reason = "Solo Navidad: " .. entry.name }
+                end
+            end
+        end
+    end
+    if Config.BeesmasOnlyFestiveBean and type(b) == "table"
+        and (tonumber(b.festiveBean) or 0) > 0 and (tonumber(b.festiveCooldown) or 0) <= 0
+        and os.clock() >= (state.FestiveBackoff or 0) then
+        local field = nil
+        local zones = workspace:FindFirstChild("FlowerZones")
+        if snapshot and snapshot.currentZone and zones then
+            local current = zones:FindFirstChild(snapshot.currentZone)
+            if current and current:IsA("BasePart") then field = snapshot.currentZone end
+        end
+        if not field and snapshot then field = selectField(snapshot, {}) end
+        if field then
+            state.message = "Solo Navidad: plantar Festive Sprout"
+            return { kind = "UseFestiveBean", field = field,
+                reason = "Solo Navidad: usar Festive Bean (" .. tostring(b.festiveBean) .. ")" }
+        end
+        state.message = "Solo Navidad: Festive Bean lista; sin campo accesible"
+    end
+    state.message = "Solo Navidad: esperando Snowflakes / Gingerbread / juguetes"
+    return { kind = "BeesmasWait", reason = state.message }
 end
 
 function API.CollectTabbyToken(field,generation)
@@ -5621,7 +5924,7 @@ local function farmSlice(action, generation)
         teleport(field.CFrame + Vector3.new(0, field.Size.Y / 2 + 3, 0), generation)
     end
     local sprinklerAnchor=action.eventKind=="Puffshroom" and eventBody(action.eventTarget,action.eventKind) or nil
-    if action.eventKind~="Puffshroom" or sprinklerAnchor then
+    if not action.xmasOnly and (action.eventKind~="Puffshroom" or sprinklerAnchor) then
         API.SprinklerController:Ensure(field,generation,sprinklerAnchor)
     end
     if not alive(generation) then return end
@@ -5646,13 +5949,13 @@ local function farmSlice(action, generation)
             local mondo=liveMonster("Mondo Chick")
             if not action.sprout and mondo and (not API.BossPolicy.lock or API.BossPolicy.lock=="Mondo Chick") and API.BossPolicy:Ready("Mondo Chick") and API.CheckBossLevel("Mondo Chick",Cache:Get(),mondo) then return end
         end
-        if now>=nextBoostScan then
+        if not action.xmasOnly and now>=nextBoostScan then
             nextBoostScan=now+1
             local boosted=API.BoostFarmAction(runtime.LastSnapshot or {})
             if action.boost and (not boosted or boosted.field~=action.field) then return end
             if not action.boost and boosted and boosted.field~=action.field then return end
         end
-        if not action.boost and not action.sprout and Config.AutoEvents and now >= nextEventScan and now >= runtime.EventResumeAt then
+        if not action.xmasOnly and not action.boost and not action.sprout and Config.AutoEvents and now >= nextEventScan and now >= runtime.EventResumeAt then
             nextEventScan = now + 0.5
             local candidates = scanEvents(runtime.LastSnapshot or {})
             local urgent = candidates[1]
@@ -5718,9 +6021,14 @@ local function farmSlice(action, generation)
 
         if action.goo then API.QuestSupport:UseGoo(generation) end
         if now >= nextToken and action.eventKind ~= "Meteor" then
-            local puffBody=action.eventKind=="Puffshroom" and eventBody(action.eventTarget,action.eventKind)
-            -- Loot gets a full-field pass even while the puff orbit stays 10 studs out.
-            collectToken(field,generation)
+            if action.xmasOnly then
+                -- Only target icons, anywhere in the world, never generic loot.
+                sweepBeesmasOnly(generation, 6, 1.2)
+            else
+                local puffBody=action.eventKind=="Puffshroom" and eventBody(action.eventTarget,action.eventKind)
+                -- Loot gets a full-field pass even while the puff orbit stays 10 studs out.
+                collectToken(field,generation)
+            end
             nextToken = os.clock() + Config.TokenScanInterval
         end
         observation = runtime.FarmObservation
@@ -5747,12 +6055,12 @@ local function farmSlice(action, generation)
         if runtime.LastSprout and not runtime.LastSprout.Parent then
             local poppedField = runtime.LastSproutField
             settleSproutEnd()
-            if poppedField == action.field and Config.AutoTokens then
+            if not action.xmasOnly and poppedField == action.field and Config.AutoTokens then
                 drainEventLoot(field,generation)
             end
         end
         local sprout, sproutBodyPart
-        if Config.AutoSprouts then
+        if Config.AutoSprouts or action.xmasOnly then
             sprout, sproutBodyPart = fieldSprout(field, r.Position)
             runtime.SproutName = sprout and sprout.Name or nil
             if sprout then
@@ -6698,11 +7006,8 @@ do
             local ok, passed = pcall(function() return reqsPass(stats, require(requirement)) end)
             if not ok or passed ~= true then return nil, nil, "Toy requirements not met: " .. name end
         end
-        local cooldownValue = model:FindFirstChild("Cooldown")
-        local cooldown = cooldownValue and tonumber(cooldownValue.Value) or 0
         local now = math.floor(require(RS.OsTime)())
-        local last = tonumber((stats.ToyTimes or {})[name]) or 0
-        local left = last > 0 and (last + cooldown - now) or 0
+        local left = toyCooldownLeft(model, stats, now)
         if left > 0 then return nil, nil, string.format("%s cooldown: %ds left", name, math.ceil(left)) end
         local backoff = (runtime.ToyBackoff[name] or 0) - os.clock()
         if backoff > 0 then return nil, nil, string.format("%s retry in %ds", name, math.ceil(backoff)) end
@@ -6759,6 +7064,98 @@ do
         runtime.ToyBackoff[name] = os.clock() + 120
         API.ToyState.message = "Activation unconfirmed: " .. name
         log("Toy", API.ToyState.message)
+        return false
+    end
+
+    -- Exclusive Beesmas mode: FestiveBean.PlayerActive.ClientActivate is the
+    -- same path PAGuiTiles uses. It skips CarefulUsage (inventory-only) and
+    -- fires PlayerActivesCommand, so the server plants a Festive Sprout in the
+    -- field the character stands in. Verified by bean count, use timestamp or
+    -- a new live sprout.
+    function API.UseFestiveBean(action, generation)
+        local state = runtime.BeesmasOnly
+        local stats = Cache:Update()
+        local count = tonumber((stats.Eggs or {}).FestiveBean) or 0
+        if count <= 0 then
+            state.message = "Sin Festive Bean en inventario"
+            state.FestiveBackoff = os.clock() + 60
+            return false
+        end
+        local okDef, def = pcall(EggTypes.Get, "FestiveBean")
+        local pa = okDef and type(def) == "table" and def.PlayerActive or nil
+        if type(pa) ~= "table" then
+            state.message = "Festive Bean PlayerActive no disponible"
+            state.FestiveBackoff = os.clock() + 120
+            return false
+        end
+        local okCan, can = pcall(function() return pa:CanActivate() end)
+        if not okCan or not can then
+            local okCd, onCooldown = pcall(function() return (pa:IsOnCooldown()) end)
+            if okCd and onCooldown then
+                local _, left = festiveBeanInfo(stats, beesmasNow())
+                local seconds = math.ceil(tonumber(left) or 0)
+                state.message = "Festive Bean en cooldown: " .. tostring(seconds) .. "s"
+                state.FestiveBackoff = os.clock() + math.clamp(seconds, 2, 60)
+            else
+                state.message = "Festive Bean no se puede activar"
+                state.FestiveBackoff = os.clock() + 30
+            end
+            runtime.SnapshotAt = 0
+            return false
+        end
+        local zones = workspace:FindFirstChild("FlowerZones")
+        local field = action.field and zones and zones:FindFirstChild(action.field) or nil
+        if not (field and field:IsA("BasePart")) then
+            for _, part in ipairs(zones and zones:GetChildren() or {}) do
+                if part:IsA("BasePart") then field = part break end
+            end
+        end
+        assert(field, "Beesmas field unavailable")
+        local _, _, root = character()
+        if not inside(field, root.Position) then
+            teleport(field.CFrame + Vector3.new(0, field.Size.Y / 2 + 3, 0), generation)
+        end
+        if not alive(generation) then return false end
+        local _, _, arrived = character()
+        assert(inside(field, arrived.Position), "Position correction: Beesmas field entry not verified")
+        local beforeTime = tonumber((stats.PlayerActiveTimes or {})["Festive Bean"]) or 0
+        local beforeLastUse = tonumber(pa.LastUseTime) or 0
+        local sproutsFolder = workspace:FindFirstChild("Sprouts")
+        local function liveSproutCount()
+            local n = 0
+            for _, s in ipairs(sproutsFolder and sproutsFolder:GetChildren() or {}) do
+                if sproutBody(s) then n += 1 end
+            end
+            return n
+        end
+        local beforeSprouts = liveSproutCount()
+        state.FestiveBackoff = os.clock() + 60
+        local ok, problem = pcall(function() pa:ClientActivate() end)
+        if not ok then
+            state.message = "Festive Bean fallo: " .. tostring(problem)
+            log("Beesmas", state.message)
+            return false
+        end
+        local deadline = os.clock() + 8
+        while alive(generation) and os.clock() < deadline do
+            waitFor(0.2, generation)
+            local after = Cache:Update() or {}
+            local afterCount = tonumber((after.Eggs or {}).FestiveBean) or 0
+            local afterTime = tonumber((after.PlayerActiveTimes or {})["Festive Bean"]) or 0
+            local afterLastUse = tonumber(pa.LastUseTime) or 0
+            if afterCount < count or afterTime > beforeTime or afterLastUse > beforeLastUse
+                or liveSproutCount() > beforeSprouts then
+                state.festiveUses += 1
+                state.FestiveBackoff = 0
+                state.message = "Festive Sprout plantado"
+                runtime.SnapshotAt = 0
+                log("Beesmas", state.message)
+                return true
+            end
+        end
+        state.FestiveBackoff = os.clock() + 120
+        state.message = "Festive Bean sin confirmar"
+        log("Beesmas", state.message)
         return false
     end
 
@@ -7612,6 +8009,7 @@ local function combat(action, generation)
     local bestHealth = initialHum and initialHum.Health or math.huge
     local lastDamageAt, stalled, vanishedAt = os.clock(), false, nil
     local nextThreatScan = 0
+    local nextXmasLootAt = 0
     local lastBodyPos, lastBodyAt, lungeUntil, lastOrbitAt = nil, 0, 0, nil
     local lowHealth, noRoute = false, false
     local routeBlockedSince=nil
@@ -7641,6 +8039,15 @@ local function combat(action, generation)
         vanishedAt = nil
         local mh = target:FindFirstChildOfClass("Humanoid")
         if not mh or mh.Health <= 0 then break end
+        if action.xmasOnly and os.clock() >= nextXmasLootAt then
+            nextXmasLootAt = os.clock() + 1.5
+            local _, humNow, rootNow = character()
+            if humNow.Health >= humNow.MaxHealth * 0.55 and rootNow then
+                -- Snowbear drops Snowflakes every quarter health; collect them
+                -- before they expire, then restore the fight position.
+                sweepBeesmasOnly(generation, 4, 0.6, rootNow.Position, 160)
+            end
+        end
         if isBoss then
             if mh.Health < bestHealth then bestHealth, lastDamageAt = mh.Health, os.clock() end
             runtime.BossHealth = {name=monsterType,health=mh.Health,maxHealth=mh.MaxHealth,secondsLeft=duration<math.huge and math.max(0,math.ceil(deadline-os.clock())) or nil}
@@ -7857,7 +8264,7 @@ local function combat(action, generation)
     -- Also sweep when the model vanished but the kill counter arrived late or another bee got credit.
     local targetHum=target and target:FindFirstChildOfClass("Humanoid")
     local disappeared=vanishedAt~=nil or (target and (not target.Parent or (targetHum and targetHum.Health<=0)))
-    if Config.AutoTokens and alive(generation) and (after>before or disappeared) then
+    if Config.AutoTokens and not Config.BeesmasOnly and alive(generation) and (after>before or disappeared) then
         local center=lootPosition or lastBodyPos or spawnPos
         if center then
             local zone=zonePartAt(center)
@@ -8045,8 +8452,28 @@ function API.GetStatus()
             readyBoxes = runtime.LastSnapshot.beesmas.readyBoxes, readyToys = runtime.LastSnapshot.beesmas.readyToys,
             presentKey = runtime.LastSnapshot.beesmas.presentKey,
             canBuyPresent = runtime.LastSnapshot.beesmas.canBuyPresent,
+            festiveBean = runtime.LastSnapshot.beesmas.festiveBean,
+            festiveCooldown = runtime.LastSnapshot.beesmas.festiveCooldown,
             state = runtime.Beesmas,
         } or nil,
+        beesmasOnly = {
+            enabled = Config.BeesmasOnly,
+            snowflakes = Config.BeesmasOnlySnowflakes,
+            gingerbread = Config.BeesmasOnlyGingerbread,
+            toys = Config.BeesmasOnlyToys,
+            festiveBean = Config.BeesmasOnlyFestiveBean,
+            tokens = runtime.BeesmasOnly.tokens,
+            snowflakeTokens = runtime.BeesmasOnly.snowflakes,
+            gingerbreadTokens = runtime.BeesmasOnly.gingerbread,
+            sproutsPopped = runtime.SproutsPopped,
+            sweeps = runtime.BeesmasOnly.sweeps,
+            skipped = runtime.BeesmasOnly.skipped,
+            festiveUses = runtime.BeesmasOnly.festiveUses,
+            toysUsed = runtime.BeesmasOnly.toysUsed,
+            lastToy = runtime.BeesmasOnly.lastToy,
+            lastToken = runtime.BeesmasOnly.lastToken,
+            state = runtime.BeesmasOnly,
+        },
         beesmasQuests = (function()
             local count = 0
             for _, quest in ipairs(runtime.LastSnapshot and runtime.LastSnapshot.quests or {}) do
@@ -8174,7 +8601,15 @@ function API.Step()
         elseif action.kind == "RedeemCodes" then redeemCodes(generation)
         elseif action.kind == "HatchEgg" then hatchEgg(action, generation)
         elseif action.kind == "Dispenser" then API.ClaimDispenser(action,generation)
-        elseif action.kind == "UseToy" then API.UseToy(action,generation)
+        elseif action.kind == "UseToy" then
+            local used = API.UseToy(action,generation)
+            if used and action.xmasOnly then
+                runtime.BeesmasOnly.toysUsed += 1
+                runtime.BeesmasOnly.lastToy = action.name
+                runtime.BeesmasOnly.message = "Usado " .. tostring(action.name)
+            end
+        elseif action.kind == "UseFestiveBean" then API.UseFestiveBean(action,generation)
+        elseif action.kind == "BeesmasTokens" then sweepBeesmasOnly(generation)
         elseif action.kind == "GivePresent" then API.GiveBeesmasPresent(action,generation)
         elseif action.kind == "BuyPresent" then API.BuyBeesmasPresent(action,generation)
         elseif action.kind == "Bloom" then API.PlayBloom(action,generation)
@@ -8296,7 +8731,7 @@ task.spawn(function()
     while true do
         task.wait(0.5)
         if runtime.Running and not runtime.BloomPreempting and not runtime.SproutPreempting and Config.AutoQuest and Config.AutoFarm
-            and os.clock() >= (runtime.BloomPreemptAt or 0) then
+            and not Config.BeesmasOnly and os.clock() >= (runtime.BloomPreemptAt or 0) then
             local snapshot = runtime.LastSnapshot
             local last = runtime.LastAction
             if snapshot and not (last and last.kind == "Bloom") and API.Progress and API.Progress.Order then
@@ -8339,7 +8774,7 @@ task.spawn(function()
     while true do
         task.wait(0.25)
         if runtime.Running and runtime.Busy and not runtime.SproutPreempting and not runtime.BloomPreempting
-            and sproutOverdue() then
+            and not Config.BeesmasOnly and sproutOverdue() then
             local last = runtime.LastAction
             if not sproutInterruptProtected(last) then
                 runtime.SproutPreempting = true
@@ -8459,8 +8894,32 @@ function API.SetOption(name, value)
 end
 
 function API.RunSelfTests()
-    local saved, keys = {}, { "AutoConvert", "AutoQuest", "AutoFarm", "AutoTokens", "AutoFeedBasicTreats", "AutoBeesmas", "BeesmasBuyPresent", "BeesmasGiftBoxes", "BeesmasToys", "FocusNPC", "TreatBudget", "AutoCodes", "AutoEggs", "AutoCombat", "AutoBosses", "AutoSprouts", "AutoEvents", "EventSprouts", "SproutMaxGapSeconds", "SproutMaxFarmSeconds", "CraftUseRoyalJelly", "AutoDispensers", "AutoMemoryMatch" }
+    local saved, keys = {}, { "AutoConvert", "AutoQuest", "AutoFarm", "AutoTokens", "AutoFeedBasicTreats", "AutoBeesmas", "BeesmasBuyPresent", "BeesmasGiftBoxes", "BeesmasToys", "BeesmasOnly", "BeesmasOnlySnowflakes", "BeesmasOnlyGingerbread", "BeesmasOnlyToys", "BeesmasOnlyFestiveBean", "FocusNPC", "TreatBudget", "AutoCodes", "AutoEggs", "AutoCombat", "AutoBosses", "AutoSprouts", "AutoEvents", "EventSprouts", "SproutMaxGapSeconds", "SproutMaxFarmSeconds", "CraftUseRoyalJelly", "AutoDispensers", "AutoMemoryMatch" }
     for _, key in ipairs(keys) do saved[key] = Config[key] end
+    local hiddenDecals, hiddenSproutParts, testCleanup = {}, {}, {}
+    local toyBackoffNames = { "Snow Machine", "Gingerbread House", "Snowbear" }
+    local toyBackoffSaved = {}
+    for _, name in ipairs(toyBackoffNames) do toyBackoffSaved[name] = runtime.ToyBackoff[name] end
+    local combatBackoffSaved = runtime.CombatBackoff
+    local beesmasOnlyMessageSaved = runtime.BeesmasOnly.message
+    local function hideLiveBeesmasState()
+        local folder = workspace:FindFirstChild("Collectibles")
+        for _, token in ipairs(folder and folder:GetChildren() or {}) do
+            local decal = token:FindFirstChild("FrontDecal")
+            if decal and decal:IsA("Decal") and decal.Transparency < 1 then
+                table.insert(hiddenDecals, { decal = decal, transparency = decal.Transparency })
+                decal.Transparency = 1
+            end
+        end
+        local sprouts = workspace:FindFirstChild("Sprouts")
+        for _, sprout in ipairs(sprouts and sprouts:GetChildren() or {}) do
+            local body = sproutBody(sprout)
+            if body and body.Transparency < 1 then
+                table.insert(hiddenSproutParts, { part = body, transparency = body.Transparency })
+                body.Transparency = 1
+            end
+        end
+    end
     local spent = runtime.TreatsSpent
     local codesDoneSaved = runtime.CodesDone
     local fieldBackoffSaved = runtime.FieldBackoff
@@ -8480,6 +8939,11 @@ function API.RunSelfTests()
     Config.AutoDispensers = false
     Config.AutoMemoryMatch = false
     Config.FocusNPC, Config.TreatBudget, runtime.TreatsSpent = "", 100, 0
+    Config.BeesmasOnly = false
+    Config.BeesmasOnlySnowflakes, Config.BeesmasOnlyGingerbread = true, true
+    Config.BeesmasOnlyToys, Config.BeesmasOnlyFestiveBean = true, true
+    for _, name in ipairs(toyBackoffNames) do runtime.ToyBackoff[name] = 0 end
+    runtime.CombatBackoff = 0
     local function run()
     local function snapshot()
         return { bees = 16, pollen = 0, capacity = 100, collector = "Magnet", treats = 5,
@@ -9046,11 +9510,155 @@ function API.RunSelfTests()
     assert(API.BeesmasPlan(boxSnap) == nil)
     Config.AutoBeesmas, Config.BeesmasGiftBoxes, Config.BeesmasToys = true, true, true
     table.insert(tests, "Beesmas toggles gate gift boxes and seasonal toys independently")
+    -- 0.41.0: exclusive Snowflake / Gingerbread Bear mode.
+    hideLiveBeesmasState()
+    Config.AutoConvert = true
+    Config.BeesmasOnly = true
+    Config.BeesmasOnlySnowflakes, Config.BeesmasOnlyGingerbread = true, true
+    Config.BeesmasOnlyToys, Config.BeesmasOnlyFestiveBean = true, true
+    local onlySnap = snapshot()
+    onlySnap.pollen = 95
+    onlySnap.quests = { { name = "Only test", npc = "Black Bear", tasks = { taskObjective("Collect Pollen", { color = "Blue" }) } } }
+    onlySnap.beesmas = { readyToys = {}, readyBoxes = {}, festiveBean = 0, festiveCooldown = 0 }
+    local onlyPlan = API.Plan(onlySnap)
+    local exclusiveKind = onlyPlan.kind == "BeesmasTokens" or onlyPlan.kind == "BeesmasWait"
+        or (onlyPlan.kind == "Farm" and onlyPlan.xmasOnly == true)
+        or (onlyPlan.kind == "Combat" and onlyPlan.monster == "Snowbear" and onlyPlan.xmasOnly == true)
+        or (onlyPlan.kind == "UseToy" and onlyPlan.xmasOnly == true)
+        or (onlyPlan.kind == "Convert" and tostring(onlyPlan.reason):find("Solo Navidad", 1, true) ~= nil)
+    assert(exclusiveKind, "Exclusive mode escaped with " .. tostring(onlyPlan.kind) .. ": " .. tostring(onlyPlan.reason))
+    table.insert(tests, "Exclusive Beesmas mode ignores quests, pollen and conversion and only schedules Snowflake/Gingerbread actions")
+
+    local toySnap = snapshot()
+    toySnap.currentZone = "Blue Flower Field"
+    toySnap.beesmas = { readyToys = { { name = "Honeyday Candles" }, { name = "Gingerbread House" },
+        { name = "Snow Machine" }, { name = "Snowbear" } }, readyBoxes = {}, festiveBean = 0, festiveCooldown = 0 }
+    local toyOnly = beesmasOnlyPlan(toySnap, { skipTokens = true, skipCombat = true, skipSprout = true })
+    assert(toyOnly.kind == "UseToy" and toyOnly.name == "Snow Machine" and toyOnly.xmasOnly == true,
+        "Expected Snow Machine, got " .. tostring(toyOnly.kind) .. "/" .. tostring(toyOnly.name))
+    Config.BeesmasOnlySnowflakes = false
+    toyOnly = beesmasOnlyPlan(toySnap, { skipTokens = true, skipCombat = true, skipSprout = true })
+    assert(toyOnly.kind == "UseToy" and toyOnly.name == "Gingerbread House")
+    Config.BeesmasOnlyToys = false
+    toySnap.beesmas.readyToys = { { name = "Gingerbread House" } }
+    assert(beesmasOnlyPlan(toySnap, { skipTokens = true, skipCombat = true, skipSprout = true }).kind == "BeesmasWait")
+    Config.BeesmasOnlySnowflakes, Config.BeesmasOnlyToys = true, true
+    table.insert(tests, "Exclusive Beesmas mode uses only Snow Machine, Snowbear and Gingerbread House and respects target toggles")
+
+    local festiveSnap = snapshot()
+    festiveSnap.currentZone = "Blue Flower Field"
+    festiveSnap.beesmas = { readyToys = {}, readyBoxes = {}, festiveBean = 2, festiveCooldown = 0 }
+    local festiveOnly = beesmasOnlyPlan(festiveSnap, { skipTokens = true, skipCombat = true, skipSprout = true })
+    assert(festiveOnly.kind == "UseFestiveBean" and festiveOnly.field ~= nil)
+    festiveSnap.beesmas.festiveCooldown = 120
+    assert(beesmasOnlyPlan(festiveSnap, { skipTokens = true, skipCombat = true, skipSprout = true }).kind == "BeesmasWait")
+    Config.BeesmasOnlyFestiveBean = false
+    festiveSnap.beesmas.festiveCooldown = 0
+    assert(beesmasOnlyPlan(festiveSnap, { skipTokens = true, skipCombat = true, skipSprout = true }).kind == "BeesmasWait")
+    Config.BeesmasOnlyFestiveBean = true
+    table.insert(tests, "Exclusive Beesmas mode uses Festive Bean only in stock, off cooldown and inside an accessible field")
+
+    local snowToken = Instance.new("Part")
+    snowToken.Anchored, snowToken.CFrame = true, CFrame.new(6500, 60, 6500)
+    local snowDecal = Instance.new("Decal")
+    snowDecal.Name, snowDecal.Texture, snowDecal.Transparency, snowDecal.Parent = "FrontDecal", "rbxassetid://6087969886", 0, snowToken
+    snowToken.Parent = workspace.Collectibles
+    local gingerToken = Instance.new("Part")
+    gingerToken.Anchored, gingerToken.CFrame = true, CFrame.new(6502, 60, 6500)
+    local gingerDecal = Instance.new("Decal")
+    gingerDecal.Name, gingerDecal.Texture, gingerDecal.Transparency, gingerDecal.Parent = "FrontDecal", "rbxassetid://6077173317", 0, gingerToken
+    gingerToken.Parent = workspace.Collectibles
+    local junkToken = Instance.new("Part")
+    junkToken.Anchored, junkToken.CFrame = true, CFrame.new(6504, 60, 6500)
+    local junkDecal = Instance.new("Decal")
+    junkDecal.Name, junkDecal.Texture, junkDecal.Transparency, junkDecal.Parent = "FrontDecal", "rbxassetid://0", 0, junkToken
+    junkToken.Parent = workspace.Collectibles
+    table.insert(testCleanup, function() snowToken:Destroy() end)
+    table.insert(testCleanup, function() gingerToken:Destroy() end)
+    table.insert(testCleanup, function() junkToken:Destroy() end)
+    local tokenOnly = beesmasOnlyPlan(snapshot(), { skipCombat = true, skipSprout = true })
+    assert(tokenOnly.kind == "BeesmasTokens")
+    Config.BeesmasOnlySnowflakes = false
+    assert(beesmasOnlyPlan(snapshot(), { skipCombat = true, skipSprout = true }).kind == "BeesmasTokens")
+    Config.BeesmasOnlyGingerbread = false
+    assert(#beesmasOnlyCandidates() == 0)
+    local nonePlan = beesmasOnlyPlan(snapshot(), { skipCombat = true, skipSprout = true })
+    assert(nonePlan.kind == "BeesmasWait")
+    Config.BeesmasOnlySnowflakes, Config.BeesmasOnlyGingerbread = true, true
+    local pickField = Instance.new("Part")
+    pickField.Anchored, pickField.Size, pickField.CFrame = true, Vector3.new(200, 10, 200), CFrame.new(6500, 50, 6500)
+    pickField.Parent = workspace.FlowerZones
+    table.insert(testCleanup, function() pickField:Destroy() end)
+    assert(pickToken(pickField, Vector3.new(6500, 61, 6500), nil, nil, nil, { junkToken, gingerToken, snowToken }) == snowToken)
+    Config.BeesmasOnlySnowflakes = false
+    assert(pickToken(pickField, Vector3.new(6500, 61, 6500), nil, nil, nil, { junkToken, gingerToken, snowToken }) == gingerToken)
+    Config.BeesmasOnlySnowflakes = true
+    table.insert(tests, "Exclusive Beesmas token scan and generic picker accept only Snowflake and Gingerbread icons")
+
+    local onlyField = Instance.new("Part")
+    onlyField.Name, onlyField.Size, onlyField.Anchored = "EXABeesmasOnlyField", Vector3.new(120, 10, 120), true
+    onlyField.CFrame, onlyField.Parent = CFrame.new(6500, 50, 6500), workspace.FlowerZones
+    local sproutsFolder = workspace:FindFirstChild("Sprouts")
+    if not sproutsFolder then
+        sproutsFolder = Instance.new("Folder")
+        sproutsFolder.Name, sproutsFolder.Parent = "Sprouts", workspace
+        table.insert(testCleanup, function() sproutsFolder:Destroy() end)
+    end
+    local onlySprout = Instance.new("Part")
+    onlySprout.Name, onlySprout.Anchored, onlySprout.Transparency = "Sprout", true, 0
+    onlySprout.CFrame, onlySprout.Parent = onlyField.CFrame, sproutsFolder
+    table.insert(testCleanup, function() onlySprout:Destroy() end)
+    table.insert(testCleanup, function() onlyField:Destroy() end)
+    local sproutSnap = snapshot()
+    table.insert(sproutSnap.fields, { name = "EXABeesmasOnlyField", multiplier = 1, colors = { White = 1 } })
+    sproutSnap.beesmas = { readyToys = {}, readyBoxes = {}, festiveBean = 0, festiveCooldown = 0 }
+    local sproutOnly = beesmasOnlyPlan(sproutSnap, { skipTokens = true, skipCombat = true })
+    assert(sproutOnly.kind == "Farm" and sproutOnly.field == "EXABeesmasOnlyField"
+        and sproutOnly.sprout == true and sproutOnly.xmasOnly == true,
+        "Expected exclusive sprout farm, got " .. tostring(sproutOnly.kind) .. "/" .. tostring(sproutOnly.field))
+    local fullSnap = table.clone(sproutSnap)
+    fullSnap.pollen, fullSnap.capacity = 95, 100
+    local convertOnly = beesmasOnlyPlan(fullSnap, { skipTokens = true, skipCombat = true })
+    assert(convertOnly.kind == "Convert", "Expected Convert before sprout farm, got " .. tostring(convertOnly.kind))
+    table.insert(tests, "Exclusive Beesmas mode farms active sprouts and converts a full backpack first")
+
+    local fakeSnowbear = Instance.new("Model")
+    fakeSnowbear.Name = "EXASnowbear"
+    local sbTag = Instance.new("StringValue")
+    sbTag.Name, sbTag.Value, sbTag.Parent = "MonsterType", "Snowbear", fakeSnowbear
+    local sbHum = Instance.new("Humanoid")
+    sbHum.MaxHealth, sbHum.Health, sbHum.Parent = 100, 100, fakeSnowbear
+    fakeSnowbear.Parent = workspace
+    table.insert(testCleanup, function() fakeSnowbear:Destroy() end)
+    runtime.CombatBackoff = 0
+    local combatSnap = snapshot()
+    combatSnap.beesmas = { readyToys = {}, readyBoxes = {}, festiveBean = 0, festiveCooldown = 0 }
+    local combatOnly = beesmasOnlyPlan(combatSnap, { skipTokens = true, skipSprout = true })
+    assert(combatOnly.kind == "Combat" and combatOnly.monster == "Snowbear" and combatOnly.xmasOnly == true)
+    Config.BeesmasOnlySnowflakes = false
+    assert(beesmasOnlyPlan(combatSnap, { skipTokens = true, skipSprout = true }).kind ~= "Combat")
+    Config.BeesmasOnlySnowflakes = true
+    table.insert(tests, "Exclusive Beesmas mode fights a live Snowbear only when Snowflakes are targeted")
+
+    local toyModel = Instance.new("Model")
+    toyModel.Name = "EXA Cooldown Toy"
+    local cdValue = Instance.new("NumberValue")
+    cdValue.Name, cdValue.Value, cdValue.Parent = "Cooldown", 7200, toyModel
+    local cdLeft = toyCooldownLeft(toyModel, { ToyTimes = { ["EXA Cooldown Toy"] = 1000 } }, 1010)
+    assert(math.abs(cdLeft - 7190) < 0.001)
+    assert(toyCooldownLeft(toyModel, { ToyTimes = { ["EXA Cooldown Toy"] = 1000 } }, 9000) == 0)
+    table.insert(tests, "Beesmas toy cooldown uses server time like the live client")
     return tests
     end
     suppressSave = true
     local ok, result = pcall(run)
     suppressSave = false
+    for i = #testCleanup, 1, -1 do pcall(testCleanup[i]) end
+    for _, entry in ipairs(hiddenDecals) do pcall(function() entry.decal.Transparency = entry.transparency end) end
+    for _, entry in ipairs(hiddenSproutParts) do pcall(function() entry.part.Transparency = entry.transparency end) end
+    for name, value in pairs(toyBackoffSaved) do runtime.ToyBackoff[name] = value end
+    runtime.CombatBackoff = combatBackoffSaved
+    runtime.BeesmasOnly.message = beesmasOnlyMessageSaved
     for _, key in ipairs(keys) do Config[key] = saved[key] end
     runtime.TreatsSpent = spent
     runtime.CodesDone = codesDoneSaved
@@ -28689,10 +29297,21 @@ return function(api, kit, installLogo)
     xmasOptions:AddLabel("Cajas: solo cuando Xmas2026Tracker cubre su DecoCount.")
     xmasOptions:AddLabel("Juguetes: solo IsBeesmasToy con requisitos cumplidos y sin cooldown.")
     xmasOptions:AddLabel("Prioridad: Present > cajas > juguetes > Memory Match.")
+    local xmasOnly = xmasTab:AddSection("Solo copos y galletas", "Left")
+    toggle(xmasOnly, "BeesmasOnly", "Modo exclusivo: solo Snowflakes y Gingerbread Bears")
+    toggle(xmasOnly, "BeesmasOnlySnowflakes", "Buscar copos de nieve")
+    toggle(xmasOnly, "BeesmasOnlyGingerbread", "Buscar galletas de jengibre")
+    toggle(xmasOnly, "BeesmasOnlyToys", "Usar Snow Machine, Gingerbread House y Snowbear")
+    toggle(xmasOnly, "BeesmasOnlyFestiveBean", "Usar Festive Bean cuando este lista")
+    xmasOnly:AddLabel("Exclusivo: no granjea polen, misiones, jefes ni loot generico.")
+    xmasOnly:AddLabel("Barre todos los Collectibles y recoge solo los iconos elegidos.")
+    xmasOnly:AddLabel("Farmea brotes activos para soltar su recompensa; usa Festive Bean y juguetes listos.")
+    xmasOnly:AddLabel("Snowbear se invoca con su juguete y se derrota para soltar Snowflakes.")
     local xmasStatus = xmasTab:AddSection("Estado navideno", "Right")
     UI.Labels.Beesmas = xmasStatus:AddLabel("Beesmas: esperando datos")
     UI.Labels.BeesmasToys = xmasStatus:AddLabel("Cajas listas: ninguna | Juguetes listos: ninguno")
     UI.Labels.BeesmasQuests = xmasStatus:AddLabel("Quests 2026: - | Bloqueos: 0")
+    UI.Labels.BeesmasOnly = xmasStatus:AddLabel("Solo Navidad: apagado")
 
     local craftTab = window:AddTab({Title="Crafting",Icon=""})
     local crafting = craftTab:AddSection("Auto Craft", "Left")
@@ -29044,6 +29663,26 @@ return function(api, kit, installLogo)
             end
             local quests = tonumber(status.beesmasQuests or 0) or 0
             UI.Labels.BeesmasQuests:SetText("Quests 2026 activas: " .. tostring(quests) .. " | Bloqueos: " .. blockers)
+        end
+        if UI.Labels.BeesmasOnly then
+            local o = status.beesmasOnly or {}
+            local text
+            if not o.enabled then
+                text = "Solo Navidad: apagado"
+            else
+                local targets = {}
+                if o.snowflakes then targets[#targets + 1] = "copos" end
+                if o.gingerbread then targets[#targets + 1] = "galletas" end
+                text = "Solo Navidad: " .. (#targets > 0 and table.concat(targets, " + ") or "sin objetivos")
+                    .. " | Tokens: " .. tostring(o.snowflakeTokens or 0) .. " copos, "
+                    .. tostring(o.gingerbreadTokens or 0) .. " galletas"
+                    .. " | Brotes: " .. tostring(o.sproutsPopped or 0)
+                    .. " | Juguetes: " .. tostring(o.toysUsed or 0)
+                    .. " | Festive Bean: " .. tostring(o.festiveUses or 0)
+                local st = o.state or {}
+                if st.message then text ..= "\n" .. escape(tostring(st.message)) end
+            end
+            UI.Labels.BeesmasOnly:SetText(text)
         end
         local eventRows = {}
         for _, item in ipairs(api.GetEvents()) do table.insert(eventRows, (escape(item.kind .. ": " .. item.field .. (item.remainingPollen and (" | " .. number(item.remainingPollen) .. " pollen left") or "")))) end
