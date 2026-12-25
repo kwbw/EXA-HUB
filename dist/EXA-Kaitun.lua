@@ -1,5 +1,5 @@
 -- Built by Olivia — https://discord.gg/ojailbreaks
--- EXA Kaitun 0.38.0 / Real / self-contained manual launcher.
+-- EXA Kaitun 0.39.0 / Real / self-contained manual launcher.
 assert(game.PlaceId==1537690962,"Open Bee Swarm Simulator first")
 assert(type(getreg)=="function" and type(setfenv)=="function","Real environment functions unavailable")
 local lifecycle=...
@@ -333,7 +333,7 @@ local runtime = {
     TokenLedger = {}, TokenName = nil, TokenPriorityHits = 0,
     Route = nil, RouteLaps = 0, FarmSliceId = 0,
     SproutName = nil, SproutsPopped = 0, SproutsAbandoned = 0, LastSproutField = nil, LastSproutFarmAt = nil,
-    LastSproutFarmStartedAt = nil, IgnoredSprouts = setmetatable({}, {__mode="k"}),
+    LastSproutFarmStartedAt = nil, LastSproutPos = nil, LastSproutName = nil, IgnoredSprouts = setmetatable({}, {__mode="k"}),
     Dodges = 0, LastDodgeAt = 0, ThreatName = nil, ThreatDistance = nil, OrbitSign = 1,
     SoftErrors = 0, ErrorBackoff = nil,
     GearAttempts = {}, GearBought = 0, GearLast = nil, TreatsBought = 0, TreatBuys = 0,
@@ -366,7 +366,7 @@ if env.BSS_KAITUN then
     runtime.PreviousLoot=old.Loot
     runtime.PreviousQuestBudget=old.QuestSupport and {gumdrops=old.QuestSupport.gumdrops,crafts=old.QuestSupport.crafts}
 end
-local API = { Config = Config, Guide = GUIDE, Version = "0.38.0" }
+local API = { Config = Config, Guide = GUIDE, Version = "0.39.0" }
 API.SaveConfig = saveOptions
 API.ConfigPath = optionsPath
 -- ITEM_POLICY_BEGIN
@@ -1477,6 +1477,28 @@ end
 local function sproutFarmExpired(now)
     if not runtime.LastSprout or not runtime.LastSproutFarmStartedAt then return false end
     return (now or os.clock()) - runtime.LastSproutFarmStartedAt >= Config.SproutMaxFarmSeconds
+end
+-- A sprout that vanished leaves its reward pile where it stood. Queue that
+-- pile the moment the sprout is gone, even if the slice that farmed it already
+-- ended, so quest travel or another sprout cannot strand the drops.
+local function settleSproutEnd()
+    local sprout = runtime.LastSprout
+    if not sprout or sprout.Parent then return false end
+    local fieldName = runtime.LastSproutField
+    local position = runtime.LastSproutPos
+    local name = runtime.LastSproutName or sprout.Name
+    runtime.LastSprout, runtime.LastSproutField, runtime.LastSproutPos = nil, nil, nil
+    runtime.LastSproutName, runtime.LastSproutFarmStartedAt = nil, nil
+    runtime.SproutName = nil
+    if fieldName then
+        runtime.SproutsPopped += 1
+        if Config.AutoTokens and API.QueueLoot then
+            local job = API.QueueLoot(fieldName, position, 75, "Sprout: " .. tostring(name))
+            if job then job.sproutLoot = true end
+            runtime.PendingLoot = job
+        end
+    end
+    return true
 end
 local function sproutInterruptProtected(action)
     return action ~= nil and (action.kind == "Recover" or action.kind == "SproutWait"
@@ -3068,8 +3090,19 @@ end
 
 function API.Plan(snapshot)
     local blocked = {}
+    settleSproutEnd()
     if snapshot.health and snapshot.maxHealth and snapshot.health < snapshot.maxHealth * 0.55 then
         return { kind = "Recover", reason = "Recover health at the hive" }, blocked
+    end
+    -- A sprout's own reward pile outranks a new sprout, conversion and every
+    -- quest action: drops expire quickly once the sprout pops.
+    if Config.AutoTokens and API.Loot and API.Loot.jobs then
+        for _, job in ipairs(API.Loot.jobs) do
+            if job.sproutLoot then
+                runtime.PendingLoot = job
+                return { kind = "EventLoot", field = job.field, reason = "Collect sprout reward drops" }, blocked
+            end
+        end
     end
     -- A sprout is a live server event and outranks loot, conversions, bosses,
     -- quests and other events whenever one is accessible. Once the configured
@@ -3376,27 +3409,31 @@ function API.Plan(snapshot)
                     else reason = tostring(monsterType) .. " respawning" end
                 elseif objective.kind == "Use Items" and objective.item == "Treat" then
                     local remaining = math.ceil(objective.goal - objective.current)
-                    if Config.AutoFeedBasicTreats and snapshot.treats > 0 and runtime.TreatsSpent < Config.TreatBudget then
+                    if snapshot.atOwnHive and Config.AutoFeedBasicTreats and snapshot.treats > 0 and runtime.TreatsSpent < Config.TreatBudget then
                         base.kind = "FeedTreats" base.amount = math.min(remaining, snapshot.treats, 10, Config.TreatBudget - runtime.TreatsSpent)
                         return base, blocked
                     end
-                    reason = "Basic Treat inventory/budget unavailable or feeding disabled"
+                    reason = (not snapshot.atOwnHive and "Treat feeding waits until back at the hive")
+                        or "Basic Treat inventory/budget unavailable or feeding disabled"
                 elseif objective.kind == "Use Items" and ({SunflowerSeed=true,Blueberry=true,Strawberry=true,Pineapple=true})[objective.item] then
                     local remaining=math.max(0,math.ceil(objective.goal-objective.current))
                     local have=(snapshot.foods or {})[objective.item] or 0
-                    if Config.AutoFeedQuestFoods and have>0 and remaining>0 then
+                    if snapshot.atOwnHive and Config.AutoFeedQuestFoods and have>0 and remaining>0 then
                         base.kind="FeedTreats" base.item=objective.item base.amount=math.min(remaining,have,40)
                         return base,blocked
                     end
-                    reason="Quest food missing or feeding disabled"
+                    reason=(not snapshot.atOwnHive and "Quest food feeding waits until back at the hive")
+                        or "Quest food missing or feeding disabled"
                 elseif objective.kind == "Have Bees" and objective.level then
                     local target
                     for _, cell in ipairs(snapshot.cells) do if cell.level < objective.level then target = cell break end end
-                    if target and Config.AutoFeedBasicTreats and snapshot.treats > 0 and runtime.TreatsSpent < Config.TreatBudget then
+                    if snapshot.atOwnHive and target and Config.AutoFeedBasicTreats and snapshot.treats > 0 and runtime.TreatsSpent < Config.TreatBudget then
                         base.kind = "FeedTreats" base.cell = target base.amount = math.min(10, snapshot.treats, Config.TreatBudget - runtime.TreatsSpent)
                         return base, blocked
                     end
-                    reason = "Bee level objective requires more treats or economy controller"
+                    reason = (not snapshot.atOwnHive and "Treat feeding waits until back at the hive")
+                        or (not target and "Bee level objective already met")
+                        or "Bee level objective requires more treats or economy controller"
                 else reason = "Controller not implemented: " .. objective.kind end
                 table.insert(blocked, { quest = quest.name, objective = objective.description, reason = reason })
                 end
@@ -5298,18 +5335,14 @@ local function farmSlice(action, generation)
 
         -- A sprout in this field wins the route: keep collecting around it until
         -- the pollen grows it and it pops. Its drops are picked up as tokens.
+        -- A sprout that popped since the last slice leaves its reward pile where
+        -- it stood; settle queues that pile even when this slice ended early.
         if runtime.LastSprout and not runtime.LastSprout.Parent then
-            if runtime.LastSproutField == action.field then
-                runtime.SproutsPopped += 1
-                -- The popped sprout drops its reward pile right where it stood.
-                if Config.AutoTokens then
-                    drainEventLoot(field,generation)
-                end
+            local poppedField = runtime.LastSproutField
+            settleSproutEnd()
+            if poppedField == action.field and Config.AutoTokens then
+                drainEventLoot(field,generation)
             end
-            runtime.LastSprout = nil
-            runtime.LastSproutField = nil
-            runtime.LastSproutFarmStartedAt = nil
-            runtime.SproutName = nil
         end
         local sprout, sproutBodyPart
         if Config.AutoSprouts then
@@ -5319,6 +5352,8 @@ local function farmSlice(action, generation)
                 if runtime.LastSprout ~= sprout then
                     runtime.LastSprout = sprout
                     runtime.LastSproutField = action.field
+                    runtime.LastSproutPos = sproutBodyPart and sproutBodyPart.Position or sprout.Position
+                    runtime.LastSproutName = sprout.Name
                     runtime.LastSproutFarmStartedAt = os.clock()
                     log("Sprout", "Working on " .. sprout.Name)
                 end
@@ -5331,6 +5366,8 @@ local function farmSlice(action, generation)
                     runtime.LastSproutFarmAt = os.clock()
                     runtime.LastSprout = nil
                     runtime.LastSproutField = nil
+                    runtime.LastSproutPos = nil
+                    runtime.LastSproutName = nil
                     runtime.LastSproutFarmStartedAt = nil
                     runtime.SproutName = nil
                     log("Sprout", "Farm limit of " .. Config.SproutMaxFarmSeconds .. " s reached; leaving " .. sprout.Name)
@@ -5428,6 +5465,9 @@ local function farm(action, generation)
 end
 
 local function feed(action, generation)
+    -- Never feed treats over an uncollected sprout pile: settle it first so the
+    -- next plan drains the loot before any hive trip.
+    if settleSproutEnd() then return end
     local snap = readSnapshot(true)
     local cell = action.cell or snap.cells[1]
     assert(cell and action.amount and action.amount > 0, "No eligible bee/treat amount")
@@ -8037,10 +8077,15 @@ function API.RunSelfTests()
     s.quests[1].tasks = { taskObjective("Donate To Wind Shrine") }
     assert(API.Plan(s).kind == "Blocked") table.insert(tests, "Unimplemented objective is explicit; no arbitrary spending")
     s = snapshot()
+    s.atOwnHive = true
     s.quests = { { name = "Done", npc = "Black Bear", done = true, tasks = {} } }
     assert(API.Plan(s).kind == "Dialogue") table.insert(tests, "Completed quest selects hand-in")
     s.quests = { { name = "Tutorial", npc = "Mother Bear", tasks = { taskObjective("Use Items", { item = "Treat", goal = 1 }) } } }
     assert(API.Plan(s).kind == "FeedTreats" and API.Plan(s).amount == 1) table.insert(tests, "Treat objective uses only the required amount")
+    s.atOwnHive = false
+    local awayFeed = API.Plan(s)
+    assert(awayFeed.kind ~= "FeedTreats", "Treat feeding must not start away from the hive, got " .. tostring(awayFeed.kind))
+    table.insert(tests, "Treat feeding waits until back at own hive")
     assert(rankMap(16)["Mother Bear"] == 1 and rankMap(16)["Onett"] == 2 and rankMap(16)["Science Bear"] == 3)
     assert(rankMap(16)["Polar Bear"] < rankMap(16)["Black Bear"])
     local savedMacro = Config.MacroMode
@@ -8443,6 +8488,36 @@ function API.RunSelfTests()
     table.insert(tests, "A full backpack converts first instead of livelocking on an active sprout")
     fakeSprout:Destroy()
     fakeSpot:Destroy()
+    -- A sprout destroyed between slices must still queue and prioritize its
+    -- reward pile over conversion and treat feeding, even outside farmSlice.
+    local poppedSprout = Instance.new("Part")
+    poppedSprout.Name, poppedSprout.Anchored = "Sprout", true
+    poppedSprout.CFrame, poppedSprout.Parent = sproutZone.CFrame, workspace.Sprouts
+    runtime.LastSprout = poppedSprout
+    runtime.LastSproutField = "EXASproutTestField"
+    runtime.LastSproutPos = sproutZone.CFrame.Position + Vector3.new(0, 5, 0)
+    runtime.LastSproutName = "Sprout"
+    poppedSprout:Destroy()
+    local lootSnap = snapshot()
+    lootSnap.atOwnHive = true
+    lootSnap.pollen = lootSnap.capacity * 0.95
+    lootSnap.treats = 5
+    lootSnap.quests = { { name = "Treat test", npc = "Mother Bear", tasks = {
+        taskObjective("Use Items", { item = "Treat", goal = 1 }) } } }
+    local tokensSaved = Config.AutoTokens
+    Config.AutoTokens = true
+    local poppedPlan = API.Plan(lootSnap)
+    local sproutJob = runtime.PendingLoot
+    assert(poppedPlan.kind == "EventLoot" and sproutJob and sproutJob.sproutLoot
+        and sproutJob.field == "EXASproutTestField",
+        "Popped sprout loot must preempt convert and treat feeding, got " .. tostring(poppedPlan.kind))
+    assert(runtime.SproutsPopped >= 1 and runtime.LastSprout == nil and runtime.LastSproutField == nil)
+    if sproutJob and API.Loot and API.Loot.jobs then
+        for i = #API.Loot.jobs, 1, -1 do if API.Loot.jobs[i] == sproutJob then table.remove(API.Loot.jobs, i) end end
+    end
+    runtime.PendingLoot = nil
+    Config.AutoTokens = tokensSaved
+    table.insert(tests, "Sprout pop outside the slice queues loot ahead of convert and treats")
     sproutZone:Destroy()
     local fullSnap = snapshot()
     fullSnap.pollen = fullSnap.capacity * 0.95
@@ -8464,6 +8539,7 @@ function API.RunSelfTests()
     table.insert(tests, "Sprout farm limit rejects out-of-range values and accepts 600 s")
     table.insert(tests, "Plan prioritizes sprouts over Auto Events and conversion, keeps the cap independent of EventSprouts, and waits after the max sprout gap")
     local totalSnap = snapshot()
+    totalSnap.atOwnHive = true
     totalSnap.treats = 5
     totalSnap.quests = { { name = "Total test", npc = "Science Bear", tasks = {
         taskObjective("Have Total", { tag = { "Pollen", "Colors", "White" } }),
