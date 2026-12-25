@@ -1,5 +1,5 @@
 -- Built by Olivia — https://discord.gg/ojailbreaks
--- EXA Kaitun 0.39.0 / Real / self-contained manual launcher.
+-- EXA Kaitun 0.40.0 / Real / self-contained manual launcher.
 assert(game.PlaceId==1537690962,"Open Bee Swarm Simulator first")
 assert(type(getreg)=="function" and type(setfenv)=="function","Real environment functions unavailable")
 local lifecycle=...
@@ -127,6 +127,10 @@ local Config = {
     AutoSprouts = true,
     AutoEvents = true,
     AutoMemoryMatch = true,
+    AutoBeesmas = true,
+    BeesmasBuyPresent = true,
+    BeesmasGiftBoxes = true,
+    BeesmasToys = true,
     MemoryMatchHoneyReserve = 7750000,
     EventSprouts = true,
     EventPuffshrooms = true,
@@ -260,6 +264,14 @@ local NPC_NAMES = {
     "Black Bear", "Mother Bear", "Science Bear", "Onett", "Spirit Bear",
     "Panda Bear", "Dapper Bear", "Polar Bear", "Brown Bear",
 }
+-- Permanent NPCs scanned for a Beesmas 2026 GivePresent override event.
+-- Only NPCs whose OverrideEvents actually contain a GivePresent option are
+-- counted; the finished flag is read from each override's FinishReqs.
+local BEESMAS_NPCS = {
+    "Mother Bear", "Black Bear", "Brown Bear", "Panda Bear", "Science Bear",
+    "Polar Bear", "Bucko Bee", "Riley Bee", "Dapper Bear", "Stick Bug",
+    "Robo Bear", "Spirit Bear", "Gummy Bear", "Honey Bee", "Onett",
+}
 local GUIDE = {
     source = "https://www.tiktok.com/@_odr1x/photo/7519950917437869319",
     author = "Goose_mannn",
@@ -348,6 +360,8 @@ local runtime = {
     Conversion = { phase = "Idle", pollenBefore = 0, honeyBefore = 0, converted = 0, honeyGained = 0 },
     MemoryMatch = nil, MemoryMatchPlays = 0, MemoryMatchLast = nil, MemoryMatchBackoff = {},
     ToyBackoff = {}, ToyState = { claimed = 0, message = "Ready", last = nil },
+    Beesmas = { message = "Ready", presentBuys = 0, presentsGiven = 0, boxesOpened = 0,
+        toysUsed = 0, last = nil, PresentBackoff = 0 },
     BloomState = nil, BloomFailures = setmetatable({}, { __mode = "k" }),
 }
 if env.BSS_KAITUN then
@@ -366,7 +380,7 @@ if env.BSS_KAITUN then
     runtime.PreviousLoot=old.Loot
     runtime.PreviousQuestBudget=old.QuestSupport and {gumdrops=old.QuestSupport.gumdrops,crafts=old.QuestSupport.crafts}
 end
-local API = { Config = Config, Guide = GUIDE, Version = "0.39.0" }
+local API = { Config = Config, Guide = GUIDE, Version = "0.40.0" }
 API.SaveConfig = saveOptions
 API.ConfigPath = optionsPath
 -- ITEM_POLICY_BEGIN
@@ -845,15 +859,27 @@ local function resolveTask(stats, active, definition, index)
     if baseline == nil then baseline = taskType.GetStat(definition, stats, true) end
     local value = taskType.GetStat(definition, stats)
     assert(type(value) == "number" and type(baseline) == "number", "Objective counter unavailable")
-    local description = definition.Description
+    local description = definition.Description or definition.DescriptionOverride
     if type(description) == "function" then description = description(stats) end
+    local monsterType = definition.MonsterType
+    if not monsterType and type(definition.MonsterTypes) == "table" and #definition.MonsterTypes == 1 then
+        monsterType = definition.MonsterTypes[1]
+    end
     return {
         kind = definition.Type, zone = definition.Zone, color = definition.Color,
         tag = definition.Tag, item = definition.Item, level = definition.Level,
-        toy = definition.Toy, monsterType = definition.MonsterType, goal = goal,
+        toy = definition.Toy, monsterType = monsterType, goal = goal,
         current = math.max(0, value - baseline),
         done = value - baseline >= goal,
         description = type(description) == "string" and description or definition.Type,
+        -- Extra seasonal fields survive so planners can read each objective's shape
+        -- (tag lists, monster sets, packs, combo ids, nectar types, tiers) intact.
+        tags = definition.Tags, monsterTypes = definition.MonsterTypes, farmed = definition.Farmed,
+        nectarType = definition.NectarType, combo = definition.Combo, comboName = definition.ComboName,
+        rarity = definition.Rarity, set = definition.Set, tier = definition.Tier,
+        displayAsFrom = definition.DisplayAsFrom, temporary = definition.Temporary,
+        pack = definition.Pack, npc = definition.NPC, source = definition.Source,
+        visibleSource = definition.VisibleSource, descriptionOverride = definition.DescriptionOverride,
     }
 end
 
@@ -1316,6 +1342,214 @@ local function memoryMatchSummary(stats, honey)
     return result
 end
 
+-- BEESMAS_2026_BEGIN
+local function beesmasNow()
+    local ok, value = pcall(function() return require(RS.OsTime)() end)
+    if ok and type(value) == "number" then return value end
+    return os.time()
+end
+
+local function beesmasDeadline()
+    local node = RS:FindFirstChild("Xmas2026Deadline", true)
+    if not node then return nil end
+    local ok, value = pcall(function() return node.Value end)
+    return ok and tonumber(value) or nil
+end
+
+local function beesmasCatalogEntry()
+    local ok, catalog = pcall(function() return require(RS.BundleTypes.BeeBearsCatalog26) end)
+    if not ok or type(catalog) ~= "table" then return nil, nil end
+    local fallback, fallbackKey
+    for key, entry in pairs(catalog) do
+        if type(entry) == "table" and type(entry.Packs) == "table" then
+            for _, pack in ipairs(entry.Packs) do
+                if type(pack) == "table" and pack.Category == "Eggs" and pack.Type == "Present" then
+                    if key == "Xmas Present 26" then return entry, key end
+                    fallback, fallbackKey = entry, key
+                end
+            end
+        end
+    end
+    return fallback, fallbackKey
+end
+
+local function beesmasCost(entry, stats)
+    local eggs = (stats and stats.Eggs) or {}
+    local affordable = entry ~= nil
+    local parts = {}
+    for _, item in ipairs(entry and entry.Cost or {}) do
+        local have
+        if item.Category == "Honey" then have = (stats and stats.Honey) or 0
+        else have = tonumber(eggs[item.Type]) or 0 end
+        local amount = tonumber(item.Amount) or 0
+        if have < amount then affordable = false end
+        parts[#parts + 1] = { category = item.Category, type = item.Type, amount = amount, have = have }
+    end
+    return affordable, parts
+end
+
+local function inspectXmasToys(stats, now)
+    local boxes, readyBoxes, readyToys = {}, {}, {}
+    local folder = workspace:FindFirstChild("Toys")
+    if not folder then return boxes, readyBoxes, readyToys end
+    local bounds, clock = os.clock(), tonumber(now) or beesmasNow()
+    for _, model in ipairs(folder:GetChildren()) do
+        bounds += 1
+        if bounds > 300 then break end
+        if model:IsA("Model") then
+            local platform, reqModule = model:FindFirstChild("Platform"), model:FindFirstChild("Requirements")
+            if platform and platform:IsA("BasePart") then
+                local req = nil
+                if reqModule and reqModule:IsA("ModuleScript") then
+                    local ok, value = pcall(require, reqModule)
+                    if ok then req = value end
+                end
+                local reqOK = reqModule == nil
+                if reqModule then
+                    if type(req) == "table" then reqOK = reqsPass(stats, req)
+                    elseif type(req) ~= "nil" then reqOK = false end
+                end
+                local cooldownValue = model:FindFirstChild("Cooldown")
+                local cooldown = cooldownValue and tonumber(cooldownValue.Value) or 0
+                local last = tonumber((stats.ToyTimes or {})[model.Name]) or 0
+                local left = last > 0 and cooldown > 0 and math.max(0, last + cooldown - clock) or 0
+                local decoValue = model:FindFirstChild("DecoCount")
+                local isGiftBox = model:FindFirstChild("PresentRewards") ~= nil and decoValue ~= nil
+                local isBeesmasFlag = model:FindFirstChild("IsBeesmasToy")
+                local isBeesmas = isBeesmasFlag ~= nil and isBeesmasFlag.Value == true
+                local backoff = (runtime.ToyBackoff[model.Name] or 0) > clock
+                if isGiftBox then
+                    local deco = decoValue and tonumber(decoValue.Value) or 0
+                    table.insert(boxes, { name = model.Name, deco = deco, ready = reqOK and left <= 0 })
+                end
+                if reqOK and left <= 0 and not backoff then
+                    if isGiftBox then
+                        local deco = decoValue and tonumber(decoValue.Value) or 0
+                        table.insert(readyBoxes, { name = model.Name, deco = deco })
+                    end
+                    if isBeesmas then
+                        table.insert(readyToys, { name = model.Name,
+                            quest = model:FindFirstChild("QuestName") and model.QuestName.Value or nil })
+                    end
+                end
+            end
+        end
+    end
+    table.sort(boxes, function(a, b)
+        if a.ready ~= b.ready then return a.ready end
+        if a.deco ~= b.deco then return a.deco < b.deco end
+        return a.name < b.name
+    end)
+    table.sort(readyBoxes, function(a, b)
+        if a.deco ~= b.deco then return a.deco < b.deco end
+        return a.name < b.name
+    end)
+    table.sort(readyToys, function(a, b) return a.name < b.name end)
+    return boxes, readyBoxes, readyToys
+end
+
+local function beesmasGiveInfo(name, stats)
+    local okDef, definition = pcall(NPCs.Get, name)
+    if not okDef or type(definition) ~= "table" or type(definition.OverrideEvents) ~= "table" then return nil end
+    for _, event in ipairs(definition.OverrideEvents) do
+        if type(event) == "table" and event.Type == "Options" and type(event.Options) == "table" then
+            for _, option in ipairs(event.Options) do
+                if type(option) == "table" and type(option.ActionTag) == "string"
+                    and option.ActionTag:sub(1, 11) == "GivePresent" then
+                    local flag
+                    for _, req in ipairs(event.FinishReqs or {}) do
+                        if type(req) == "table" and req.Type == "Have Flags"
+                            and type(req.Flags) == "table" and req.Flags[1] then
+                            flag = req.Flags[1]
+                            break
+                        end
+                    end
+                    flag = flag or option.ActionTag:sub(12)
+                    return {
+                        npc = name, tag = option.ActionTag, flag = flag,
+                        start = reqsPass(stats, event.StartReqs),
+                        option = reqsPass(stats, option.Requirements),
+                        given = reqsPass(stats, { { Type = "Have Flags", Flags = { flag } } }),
+                    }
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function inspectBeesmas(stats, snap)
+    local eggs = stats.Eggs or {}
+    local now, deadline = beesmasNow(), beesmasDeadline()
+    local active = deadline ~= nil and now < deadline
+    local present = tonumber(eggs.Present) or 0
+    local given, remaining, offers = {}, {}, {}
+    for _, name in ipairs(BEESMAS_NPCS) do
+        local info = beesmasGiveInfo(name, stats)
+        if info then
+            if info.given then
+                table.insert(given, name)
+            else
+                table.insert(remaining, name)
+                if active and present > 0 and info.start and info.option and npcModel(name) then
+                    table.insert(offers, { npc = name, tag = info.tag, flag = info.flag })
+                end
+            end
+        end
+    end
+    local total = #given + #remaining
+    local entry, key = beesmasCatalogEntry()
+    local affordable, cost = beesmasCost(entry, stats)
+    local boxes, readyBoxes, readyToys = inspectXmasToys(stats, now)
+    return {
+        active = active, now = now, deadline = deadline,
+        present = present, tracker = tonumber(eggs.Xmas2026Tracker) or 0,
+        snowflake = tonumber(eggs.Snowflake) or 0, gingerbreadBear = tonumber(eggs.GingerbreadBear) or 0,
+        given = given, remaining = remaining, givenCount = #given, total = total,
+        giveOffers = offers, giftBoxes = boxes, readyBoxes = readyBoxes, readyToys = readyToys,
+        presentKey = key, presentCost = cost,
+        canBuyPresent = affordable and entry ~= nil and active,
+        needsBuy = present < 1 and total > 0 and #remaining > 0 and active,
+    }
+end
+
+-- Pure planner over the snapshot; execution revalidates live state.
+function API.BeesmasPlan(snapshot)
+    if not Config.AutoBeesmas or not snapshot or type(snapshot.beesmas) ~= "table" then return nil end
+    local b = snapshot.beesmas
+    if b.active and (b.present or 0) > 0 and type(b.giveOffers) == "table" then
+        for _, offer in ipairs(b.giveOffers) do
+            if (runtime.NPCBackoff[offer.npc] or 0) <= os.clock() then
+                return { kind = "GivePresent", npc = offer.npc, tag = offer.tag,
+                    reason = "Give Present to " .. tostring(offer.npc) }
+            end
+        end
+    end
+    if Config.BeesmasBuyPresent and b.active and b.needsBuy and b.canBuyPresent
+        and os.clock() >= (runtime.Beesmas.PresentBackoff or 0) then
+        return { kind = "BuyPresent", key = b.presentKey or "Xmas Present 26",
+            reason = "Buy Beesmas Present from Bee Bear catalog" }
+    end
+    if Config.BeesmasGiftBoxes then
+        for _, box in ipairs(b.readyBoxes or {}) do
+            if (runtime.ToyBackoff[box.name] or 0) <= os.clock() then
+                return { kind = "UseToy", name = box.name, giftBox = true, deco = box.deco,
+                    reason = "Open Beesmas gift box: " .. tostring(box.name) }
+            end
+        end
+    end
+    if Config.BeesmasToys then
+        for _, toy in ipairs(b.readyToys or {}) do
+            if (runtime.ToyBackoff[toy.name] or 0) <= os.clock() then
+                return { kind = "UseToy", name = toy.name, beesmasToy = true,
+                    reason = "Use Beesmas toy: " .. tostring(toy.name) }
+            end
+        end
+    end
+    return nil
+end
+-- BEESMAS_2026_END
+
 local function readSnapshot(force)
     local stats
     if force or os.clock() - runtime.SnapshotAt >= Config.RefreshSeconds then
@@ -1431,6 +1665,7 @@ local function readSnapshot(force)
     for name, deadline in pairs(runtime.NPCBackoff) do if deadline>os.clock() then snap.npcBackoff[name]=true end end
     snap.sprinklerBadges=API.Progress:Inspect(stats,snap)
     snap.materials = Materials:Inspect(stats,snap)
+    snap.beesmas = inspectBeesmas(stats, snap)
     runtime.LastSnapshot = snap
     return snap
 end
@@ -3117,6 +3352,8 @@ function API.Plan(snapshot)
             or (snapshot.pollen or 0) >= snapshot.capacity * Config.ConvertAt
         if sprout and not backpackFull then return sprout, blocked end
         if not sprout and sproutOverdue() then
+            local seasonal = API.BeesmasPlan and API.BeesmasPlan(snapshot)
+            if seasonal then return seasonal, blocked end
             local elapsed = math.floor(os.clock() - runtime.LastSproutFarmAt)
             return { kind = "SproutWait", reason = "Waiting for a sprout: " .. elapsed
                 .. " s without farming one (limit " .. Config.SproutMaxGapSeconds .. " s)" }, blocked
@@ -3156,6 +3393,8 @@ function API.Plan(snapshot)
     if boosted then return boosted,blocked end
     local dispenser=API.DispenserPlan and API.DispenserPlan(snapshot)
     if dispenser then return dispenser,blocked end
+    local seasonal=API.BeesmasPlan and API.BeesmasPlan(snapshot)
+    if seasonal then return seasonal,blocked end
     if Config.AutoMemoryMatch then
         local activeGame = activeMemoryMatchGame()
         if activeGame then
@@ -3271,6 +3510,11 @@ function API.Plan(snapshot)
             return { kind = "Dialogue", npc = offer.npc, phase = offer.phase }, blocked
         end
     end
+    -- Seasonal quest controllers the bench deliberately gates instead of
+    -- partially driving; unknown kinds fall through to the generic block.
+    local OBJECTIVE_NOTES = {
+        ["Donate To Wind Shrine"] = "Wind Shrine donation controller not implemented",
+    }
     local orderedQuests = API.Progress:Order(snapshot.quests)
     local preferredNPC = API.Progress.Preferred and API.Progress:Preferred(snapshot.quests)
     local questGroups = {}
@@ -3301,7 +3545,7 @@ function API.Plan(snapshot)
                 local base = { quest = quest.name, npc = quest.npc, objective = objective.description }
                 local reason
                 if objective.kind == "Collect Pollen" then
-                    if objective.tag and objective.tag ~= snapshot.collector then reason = "Requires collector: " .. tostring(objective.tag)
+                    if objective.tag and objective.tag ~= snapshot.collector then reason = "Collect Pollen source not implemented: " .. tostring(objective.tag)
                     elseif not Config.AutoFarm then reason = "AutoFarm disabled"
                     else
                         local sprout = sproutAction(snapshot)
@@ -3395,6 +3639,13 @@ function API.Plan(snapshot)
                     reason = reason or "Token collection disabled or field unavailable"
                 elseif objective.kind == "Defeat Monsters" then
                     local monsterType = objective.monsterType
+                    if not monsterType and type(objective.monsterTypes) == "table" then
+                        local stats = Cache:Get() or Cache:Update()
+                        for _, candidate in ipairs(objective.monsterTypes) do
+                            if monsterReady(candidate, stats) then monsterType = candidate break end
+                        end
+                        monsterType = monsterType or objective.monsterTypes[1]
+                    end
                     local ready = Config.AutoCombat and os.clock() >= (runtime.CombatBackoff or 0)
                         and monsterReady(monsterType, Cache:Get())
                     if ready then
@@ -3424,6 +3675,8 @@ function API.Plan(snapshot)
                     end
                     reason=(not snapshot.atOwnHive and "Quest food feeding waits until back at the hive")
                         or "Quest food missing or feeding disabled"
+                elseif objective.kind == "Use Items" then
+                    reason = "Use Items objective not implemented for: " .. tostring(objective.item)
                 elseif objective.kind == "Have Bees" and objective.level then
                     local target
                     for _, cell in ipairs(snapshot.cells) do if cell.level < objective.level then target = cell break end end
@@ -3434,7 +3687,7 @@ function API.Plan(snapshot)
                     reason = (not snapshot.atOwnHive and "Treat feeding waits until back at the hive")
                         or (not target and "Bee level objective already met")
                         or "Bee level objective requires more treats or economy controller"
-                else reason = "Controller not implemented: " .. objective.kind end
+                else reason = OBJECTIVE_NOTES[objective.kind] or ("Controller not implemented: " .. objective.kind) end
                 table.insert(blocked, { quest = quest.name, objective = objective.description, reason = reason })
                 end
             end
@@ -3486,15 +3739,21 @@ local function character()
     return c, h, r
 end
 
+-- The server can pull the character back after a placement; settle once and
+-- retry instead of raising on the first correction. Callers that need an exact
+-- arrival (toys, dispensers, NPCs) run their own proximity check afterwards.
 local function teleport(cf, generation, settleSeconds)
     assert(alive(generation), "Stopped")
     local _, hum, root = character()
     runtime.GroundMotion=nil
-    hum:MoveTo(cf.Position)
-    root.CFrame = cf
-    root.AssemblyLinearVelocity = Vector3.zero
-    assert(waitFor(settleSeconds or 0.4, generation), "Stopped")
-    assert((root.Position - cf.Position).Magnitude < 12, "Position correction detected")
+    for attempt = 1, 2 do
+        hum:MoveTo(cf.Position)
+        root.CFrame = cf
+        root.AssemblyLinearVelocity = Vector3.zero
+        assert(waitFor(settleSeconds or 0.4, generation), "Stopped")
+        if (root.Position - cf.Position).Magnitude < 12 then return root end
+        if attempt < 2 then assert(waitFor(0.3, generation), "Stopped") end
+    end
     return root
 end
 
@@ -3551,7 +3810,32 @@ local function dialogue(action, generation)
     for _ = 1, 180 do
         if not alive(generation) then break end
         if state.Value ~= "NPC" or ctrl.ActiveNPC.Value ~= model then break end
-        if gui and gui.OptionFrame.Visible then error("NPC requires at manual option selection") end
+        if gui and gui.OptionFrame.Visible then
+            -- A seasonal override can put a GivePresent option in front of the
+            -- regular dialogue. Take the neutral option with no ActionTag
+            -- (the "Talk to ..." entry) so quest hand-ins continue; never pick
+            -- an option that spends or summons anything.
+            local continued = false
+            local okDef, definition = pcall(NPCs.Get, action.npc)
+            if okDef and type(definition) == "table" then
+                for _, event in ipairs(definition.OverrideEvents or {}) do
+                    if type(event) == "table" and event.Type == "Options" then
+                        for index, option in ipairs(event.Options or {}) do
+                            if type(option) == "table" and option.ActionTag == nil then
+                                local button = gui.OptionFrame:FindFirstChild("Option" .. index)
+                                if button and type(firesignal) == "function"
+                                    and waitFor(0.25, generation) and gui.OptionFrame.Visible then
+                                    continued = pcall(firesignal, button.MouseButton1Click)
+                                end
+                                break
+                            end
+                        end
+                    end
+                    if continued then break end
+                end
+            end
+            if not continued then error("NPC requires at manual option selection") end
+        end
         ctrl.IncrementDialogue:Invoke()
         if not waitFor(0.12, generation) then break end
     end
@@ -3565,6 +3849,129 @@ local function dialogue(action, generation)
     runtime.SnapshotAt = os.clock()
     assert(signature(after, action.npc) ~= before, "NPC interaction produced no verified quest/state change")
     runtime.NPCBackoff[action.npc] = os.clock() + 2
+end
+
+-- Beesmas 2026: buy a Present from Bee Bear's catalog (Bundle purchase).
+function API.BuyBeesmasPresent(action, generation)
+    local entry, key = beesmasCatalogEntry()
+    assert(entry and key, "Beesmas catalog unavailable")
+    local stats = Cache:Update()
+    local affordable = beesmasCost(entry, stats)
+    if not affordable then error("Beesmas Present not affordable") end
+    local before = tonumber((stats.Eggs or {}).Present) or 0
+    local ok, result = pcall(function()
+        return Events.ClientCall("ItemPackageEvent", "Purchase", { Category = "Bundle", Type = key, Amount = 1 })
+    end)
+    if not ok or result ~= true then
+        runtime.Beesmas.PresentBackoff = os.clock() + 120
+        error("Beesmas Present purchase rejected: " .. tostring(ok and result or result))
+    end
+    local credited = false
+    for _ = 1, 5 do
+        waitFor(0.35, generation)
+        if (tonumber((Cache:Update().Eggs or {}).Present) or 0) > before then credited = true break end
+    end
+    if not credited then
+        runtime.Beesmas.PresentBackoff = os.clock() + 120
+        error("Beesmas Present purchase not credited")
+    end
+    runtime.Beesmas.PresentBackoff = 0
+    runtime.Beesmas.presentBuys += 1
+    runtime.Beesmas.last = key
+    runtime.Beesmas.message = "Bought Present"
+    runtime.SnapshotAt = 0
+    log("Beesmas", runtime.Beesmas.message)
+end
+
+-- Beesmas 2026: give a Present to an NPC through its GivePresent override
+-- option. Drives the real NPC dialogue controller: activate, advance to the
+-- option frame, pick the option matching the ActionTag, then advance the
+-- response so finishDialogue sends SelectNPCOption like a manual click.
+-- `firesignal` invokes the option button's own handler when the executor
+-- exposes it; otherwise the ActionTag goes straight through SelectNPCOption.
+function API.GiveBeesmasPresent(action, generation)
+    local npc, tag = action.npc, action.tag
+    assert(type(npc) == "string" and type(tag) == "string", "Beesmas Present without NPC or tag")
+    local model = npcModel(npc)
+    local platform = model and model:FindFirstChild("Platform")
+    assert(platform and platform:IsA("BasePart"), "Beesmas NPC platform unavailable")
+    local stats = Cache:Update()
+    local beforePresent = tonumber((stats.Eggs or {}).Present) or 0
+    local info = beesmasGiveInfo(npc, stats)
+    assert(info and info.tag == tag, "Beesmas GivePresent override unavailable: " .. npc)
+    assert(not info.given, "Beesmas Present already given to " .. npc)
+    teleport(platform.CFrame + Vector3.new(0, platform.Size.Y / 2 + 3, 0), generation)
+    assert(NPCActivator.Search(player) == model, "Beesmas NPC interaction requirements not satisfied")
+    local camera = player.PlayerGui:FindFirstChild("Camera")
+    local ctrl = camera and camera:FindFirstChild("Controllers") and camera.Controllers:FindFirstChild("NPC")
+    local state = camera and camera:FindFirstChild("CamState")
+    assert(ctrl and state and ctrl:FindFirstChild("IncrementDialogue"), "NPC controller unavailable")
+    if ctrl.ActiveNPC.Value and ctrl.ActiveNPC.Value ~= model then error("Another NPC dialogue is active") end
+    NPCActivator.ButtonEffect(player, model)
+    runtime.ActiveNPC = model
+    assert(waitFor(0.5, generation), "Stopped")
+    local gui = player.PlayerGui.ScreenGui:FindFirstChild("NPC")
+    local optionFrame = gui and gui.OptionFrame
+    local function findOption()
+        local definition = NPCs.Get(npc)
+        for _, event in ipairs(definition and definition.OverrideEvents or {}) do
+            if type(event) == "table" and event.Type == "Options" then
+                for index, option in ipairs(event.Options or {}) do
+                    if type(option) == "table" and option.ActionTag == tag then
+                        return index, option.SafeSelectionText
+                    end
+                end
+            end
+        end
+        return nil, nil
+    end
+    local selectedNative, directSent = false, false
+    for _ = 1, 180 do
+        if not alive(generation) then break end
+        if state.Value ~= "NPC" or ctrl.ActiveNPC.Value ~= model then break end
+        if optionFrame and optionFrame.Visible then
+            local index, safeText = findOption()
+            local button = index and optionFrame:FindFirstChild("Option" .. index)
+            if button and not safeText and type(firesignal) == "function" then
+                -- Option buttons ignore clicks for 0.2 s after the frame opens.
+                if waitFor(0.25, generation) and optionFrame.Visible then
+                    local fired = pcall(firesignal, button.MouseButton1Click)
+                    if fired and not optionFrame.Visible then selectedNative = true end
+                end
+            end
+            if not selectedNative and optionFrame.Visible then
+                Events.ClientCall("SelectNPCOption", tag)
+                directSent = true
+                pcall(function() ctrl.Close:Invoke() end)
+                break
+            end
+        else
+            ctrl.IncrementDialogue:Invoke()
+        end
+        if not waitFor(0.12, generation) then break end
+    end
+    if state.Value == "NPC" and ctrl.ActiveNPC.Value == model then
+        ctrl.ActiveNPC.Value = nil
+        state.Value = "Default"
+    end
+    if directSent and optionFrame then optionFrame.Visible = false end
+    runtime.ActiveNPC = nil
+    local confirmed = false
+    for _ = 1, 8 do
+        waitFor(0.25, generation)
+        local after = Cache:Update()
+        local nowPresent = tonumber((after.Eggs or {}).Present) or 0
+        local nowGiven = reqsPass(after, { { Type = "Have Flags", Flags = { info.flag } } })
+        if nowGiven then confirmed = true break end
+        if directSent and nowPresent < beforePresent then confirmed = true break end
+    end
+    runtime.SnapshotAt = os.clock()
+    assert(confirmed, "Beesmas Present hand-in not confirmed for " .. npc)
+    runtime.Beesmas.presentsGiven += 1
+    runtime.Beesmas.last = npc
+    runtime.Beesmas.message = "Gave Present to " .. npc
+    runtime.NPCBackoff[npc] = os.clock() + 2
+    log("Beesmas", runtime.Beesmas.message)
 end
 
 local function convert(generation)
@@ -7627,7 +8034,27 @@ function API.GetStatus()
         toys=API.ToyState, bloom=runtime.BloomState, generation=runtime.Generation,
         memoryMatch = runtime.MemoryMatch, memoryMatchPlays = API.MemoryLedger.completed, memoryMatchRewards=API.MemoryLedger.rewards,
         memoryMatchLast = runtime.MemoryMatchLast,
-        memoryMatchPlan = runtime.LastSnapshot and runtime.LastSnapshot.memoryMatch or nil }
+        memoryMatchPlan = runtime.LastSnapshot and runtime.LastSnapshot.memoryMatch or nil,
+        beesmas = runtime.LastSnapshot and runtime.LastSnapshot.beesmas and {
+            active = runtime.LastSnapshot.beesmas.active, present = runtime.LastSnapshot.beesmas.present,
+            tracker = runtime.LastSnapshot.beesmas.tracker, snowflake = runtime.LastSnapshot.beesmas.snowflake,
+            gingerbreadBear = runtime.LastSnapshot.beesmas.gingerbreadBear,
+            givenCount = runtime.LastSnapshot.beesmas.givenCount, total = runtime.LastSnapshot.beesmas.total,
+            given = runtime.LastSnapshot.beesmas.given, remaining = runtime.LastSnapshot.beesmas.remaining,
+            giveOffers = runtime.LastSnapshot.beesmas.giveOffers,
+            readyBoxes = runtime.LastSnapshot.beesmas.readyBoxes, readyToys = runtime.LastSnapshot.beesmas.readyToys,
+            presentKey = runtime.LastSnapshot.beesmas.presentKey,
+            canBuyPresent = runtime.LastSnapshot.beesmas.canBuyPresent,
+            state = runtime.Beesmas,
+        } or nil,
+        beesmasQuests = (function()
+            local count = 0
+            for _, quest in ipairs(runtime.LastSnapshot and runtime.LastSnapshot.quests or {}) do
+                local name = tostring(quest.name)
+                if name:find("Xmas26", 1, true) or name:find("Xmas2026", 1, true) then count += 1 end
+            end
+            return count
+        end)() }
 end
 
 function API.GetLastSnapshot()
@@ -7748,6 +8175,8 @@ function API.Step()
         elseif action.kind == "HatchEgg" then hatchEgg(action, generation)
         elseif action.kind == "Dispenser" then API.ClaimDispenser(action,generation)
         elseif action.kind == "UseToy" then API.UseToy(action,generation)
+        elseif action.kind == "GivePresent" then API.GiveBeesmasPresent(action,generation)
+        elseif action.kind == "BuyPresent" then API.BuyBeesmasPresent(action,generation)
         elseif action.kind == "Bloom" then API.PlayBloom(action,generation)
         elseif action.kind == "MemoryMatch" then memoryMatchPlay(action, generation)
         elseif action.kind == "EventLoot" then
@@ -7793,7 +8222,7 @@ function API.Step()
         -- A missing hive or a rejected hop is a pause, not a broken run: the hive
         -- drops out for a moment on respawn and a hop can land off the platform.
         local soft = false
-        for _, pattern in ipairs({ "Owned hive", "activation", "Position correction", "Left selected field", "Hive" }) do
+        for _, pattern in ipairs({ "Owned hive", "activation", "Position correction", "Left selected field", "Hive", "Present", "Beesmas", "Toy" }) do
             if string.find(result, pattern, 1, true) then soft = true break end
         end
         runtime.ConsecutiveErrors = (runtime.ConsecutiveErrors or 0) + 1
@@ -8030,12 +8459,14 @@ function API.SetOption(name, value)
 end
 
 function API.RunSelfTests()
-    local saved, keys = {}, { "AutoConvert", "AutoQuest", "AutoFarm", "AutoTokens", "AutoFeedBasicTreats", "FocusNPC", "TreatBudget", "AutoCodes", "AutoEggs", "AutoCombat", "AutoBosses", "AutoSprouts", "AutoEvents", "EventSprouts", "SproutMaxGapSeconds", "SproutMaxFarmSeconds", "CraftUseRoyalJelly", "AutoDispensers", "AutoMemoryMatch" }
+    local saved, keys = {}, { "AutoConvert", "AutoQuest", "AutoFarm", "AutoTokens", "AutoFeedBasicTreats", "AutoBeesmas", "BeesmasBuyPresent", "BeesmasGiftBoxes", "BeesmasToys", "FocusNPC", "TreatBudget", "AutoCodes", "AutoEggs", "AutoCombat", "AutoBosses", "AutoSprouts", "AutoEvents", "EventSprouts", "SproutMaxGapSeconds", "SproutMaxFarmSeconds", "CraftUseRoyalJelly", "AutoDispensers", "AutoMemoryMatch" }
     for _, key in ipairs(keys) do saved[key] = Config[key] end
     local spent = runtime.TreatsSpent
     local codesDoneSaved = runtime.CodesDone
     local fieldBackoffSaved = runtime.FieldBackoff
     local lastSproutFarmSaved = runtime.LastSproutFarmAt
+    local beesmasBackoffSaved = runtime.Beesmas.PresentBackoff
+    runtime.Beesmas.PresentBackoff = 0
     local planterRetrySaved = API.QuestSupport and API.QuestSupport.planterRetry
     if API.QuestSupport then API.QuestSupport.planterRetry = os.clock() + 3600 end
     runtime.FieldBackoff = {}
@@ -8520,6 +8951,7 @@ function API.RunSelfTests()
     table.insert(tests, "Sprout pop outside the slice queues loot ahead of convert and treats")
     sproutZone:Destroy()
     local fullSnap = snapshot()
+    fullSnap.fields = sproutSnap.fields
     fullSnap.pollen = fullSnap.capacity * 0.95
     local fullWait = API.Plan(fullSnap)
     assert(fullWait.kind == "SproutWait", "Overdue sprout cap must outrank conversion, got " .. tostring(fullWait.kind))
@@ -8538,6 +8970,7 @@ function API.RunSelfTests()
     assert(pcall(API.SetOption, "SproutMaxFarmSeconds", 600))
     table.insert(tests, "Sprout farm limit rejects out-of-range values and accepts 600 s")
     table.insert(tests, "Plan prioritizes sprouts over Auto Events and conversion, keeps the cap independent of EventSprouts, and waits after the max sprout gap")
+    Config.AutoSprouts = false
     local totalSnap = snapshot()
     totalSnap.atOwnHive = true
     totalSnap.treats = 5
@@ -8572,6 +9005,47 @@ function API.RunSelfTests()
     assert(unknownTotal.kind == "Blocked" and #unknownBlocked == 1
         and tostring(unknownBlocked[1].reason):find("Have Total objective not implemented", 1, true) ~= nil)
     table.insert(tests, "Have Total petals plan a Bloom and unknown totals stay explicitly blocked")
+    -- Beesmas 2026 planner: GivePresent preempts the rest of the queue, BuyPresent
+    -- fills an empty Present balance, and the seasonal toggles gate gift boxes and toys.
+    local xmasSnap = snapshot()
+    xmasSnap.beesmas = { active = true, present = 1,
+        giveOffers = { { npc = "EXA Test Bear", tag = "GivePresentEXA Test BearXmas2026", flag = "EXA Test BearXmas2026" } },
+        readyBoxes = {}, readyToys = {} }
+    local givePlan = API.Plan(xmasSnap)
+    assert(givePlan.kind == "GivePresent" and givePlan.npc == "EXA Test Bear"
+        and givePlan.tag == "GivePresentEXA Test BearXmas2026",
+        "GivePresent must be planned first, got " .. tostring(givePlan.kind))
+    runtime.NPCBackoff["EXA Test Bear"] = os.clock() + 60
+    assert(API.BeesmasPlan(xmasSnap) == nil, "GivePresent must respect NPC backoff")
+    runtime.NPCBackoff["EXA Test Bear"] = nil
+    table.insert(tests, "Beesmas GivePresent is planned first and waits for NPC backoff")
+    local buySnap = snapshot()
+    buySnap.beesmas = { active = true, present = 0, needsBuy = true, canBuyPresent = true,
+        presentKey = "Xmas Present 26", giveOffers = {}, readyBoxes = {}, readyToys = {} }
+    local buyPlan = API.Plan(buySnap)
+    assert(buyPlan.kind == "BuyPresent" and buyPlan.key == "Xmas Present 26")
+    Config.BeesmasBuyPresent = false
+    assert(API.BeesmasPlan(buySnap) == nil, "BeesmasBuyPresent off must stop Present purchases")
+    Config.BeesmasBuyPresent = true
+    runtime.Beesmas.PresentBackoff = os.clock() + 60
+    assert(API.BeesmasPlan(buySnap) == nil, "Present purchase backoff must stop repeat purchases")
+    runtime.Beesmas.PresentBackoff = 0
+    table.insert(tests, "Beesmas BuyPresent fills an empty Present balance and respects toggle and backoff")
+    local boxSnap = snapshot()
+    boxSnap.beesmas = { active = true, present = 0, giveOffers = {},
+        readyBoxes = { { name = "EXA Test Gift Box", deco = 14 } },
+        readyToys = { { name = "EXA Test Toy", quest = "EXAQuest" } } }
+    local boxPlan = API.BeesmasPlan(boxSnap)
+    assert(boxPlan and boxPlan.kind == "UseToy" and boxPlan.name == "EXA Test Gift Box" and boxPlan.giftBox == true)
+    Config.BeesmasGiftBoxes = false
+    local toyPlan = API.BeesmasPlan(boxSnap)
+    assert(toyPlan and toyPlan.kind == "UseToy" and toyPlan.name == "EXA Test Toy" and toyPlan.beesmasToy == true)
+    Config.BeesmasToys = false
+    assert(API.BeesmasPlan(boxSnap) == nil)
+    Config.AutoBeesmas = false
+    assert(API.BeesmasPlan(boxSnap) == nil)
+    Config.AutoBeesmas, Config.BeesmasGiftBoxes, Config.BeesmasToys = true, true, true
+    table.insert(tests, "Beesmas toggles gate gift boxes and seasonal toys independently")
     return tests
     end
     suppressSave = true
@@ -8582,6 +9056,7 @@ function API.RunSelfTests()
     runtime.CodesDone = codesDoneSaved
     runtime.FieldBackoff = fieldBackoffSaved
     runtime.LastSproutFarmAt = lastSproutFarmSaved
+    runtime.Beesmas.PresentBackoff = beesmasBackoffSaved
     if API.QuestSupport then API.QuestSupport.planterRetry = planterRetrySaved end
     assert(ok, result)
     return result
@@ -28203,6 +28678,22 @@ return function(api, kit, installLogo)
     memory:AddLabel("Known pairs: missing guide materials first, then rare rewards. Hidden tiles are explored normally.")
     memory:AddLabel("Waits for table cooldown and keeps the honey reserve untouched.")
 
+    local xmasTab = window:AddTab({ Title = "Navidad", Icon = "" })
+    local xmasOptions = xmasTab:AddSection("Beesmas 2026", "Left")
+    toggle(xmasOptions, "AutoBeesmas", "Automatizar Beesmas 2026")
+    toggle(xmasOptions, "BeesmasBuyPresent", "Comprar Present al completar el coste")
+    toggle(xmasOptions, "BeesmasGiftBoxes", "Abrir cajas de regalo listas")
+    toggle(xmasOptions, "BeesmasToys", "Usar juguetes navideños desbloqueados")
+    xmasOptions:AddLabel("Give Present a cada NPC con override GivePresent activo.")
+    xmasOptions:AddLabel("Present: 250 Snowflake + 10 GingerbreadBear en el catalogo Bee Bear 2026.")
+    xmasOptions:AddLabel("Cajas: solo cuando Xmas2026Tracker cubre su DecoCount.")
+    xmasOptions:AddLabel("Juguetes: solo IsBeesmasToy con requisitos cumplidos y sin cooldown.")
+    xmasOptions:AddLabel("Prioridad: Present > cajas > juguetes > Memory Match.")
+    local xmasStatus = xmasTab:AddSection("Estado navideno", "Right")
+    UI.Labels.Beesmas = xmasStatus:AddLabel("Beesmas: esperando datos")
+    UI.Labels.BeesmasToys = xmasStatus:AddLabel("Cajas listas: ninguna | Juguetes listos: ninguno")
+    UI.Labels.BeesmasQuests = xmasStatus:AddLabel("Quests 2026: - | Bloqueos: 0")
+
     local craftTab = window:AddTab({Title="Crafting",Icon=""})
     local crafting = craftTab:AddSection("Auto Craft", "Left")
     toggle(crafting,"AutoCraft","Craft missing guide materials")
@@ -28523,6 +29014,36 @@ return function(api, kit, installLogo)
             end
             text ..= " | runs: " .. tostring(status.memoryMatchPlays or 0)
             UI.Labels.MemoryMatch:SetText(text)
+        end
+        if UI.Labels.Beesmas then
+            local b = status.beesmas or {}
+            local state = b.state or {}
+            local line = "Present: " .. tostring(b.present or 0)
+                .. " | Dados: " .. tostring(b.givenCount or 0) .. "/" .. tostring(b.total or 0)
+                .. " | Tracker: " .. tostring(b.tracker or 0)
+                .. " | Snowflake: " .. tostring(b.snowflake or 0)
+                .. " | Gingerbread: " .. tostring(b.gingerbreadBear or 0)
+                .. "\n" .. escape(state.message or "Ready")
+                .. " | Compras: " .. tostring(state.presentBuys or 0)
+                .. " | Entregas: " .. tostring(state.presentsGiven or 0)
+            if b.canBuyPresent then line ..= " | compra disponible" end
+            UI.Labels.Beesmas:SetText(line)
+        end
+        if UI.Labels.BeesmasToys then
+            local b = status.beesmas or {}
+            local boxes, toys = {}, {}
+            for _, box in ipairs(b.readyBoxes or {}) do boxes[#boxes + 1] = box.name .. " (" .. tostring(box.deco) .. ")" end
+            for _, toy in ipairs(b.readyToys or {}) do toys[#toys + 1] = toy.name end
+            UI.Labels.BeesmasToys:SetText("Cajas listas: " .. (#boxes > 0 and escape(table.concat(boxes, ", ")) or "ninguna")
+                .. "\nJuguetes listos: " .. (#toys > 0 and escape(table.concat(toys, ", ")) or "ninguno"))
+        end
+        if UI.Labels.BeesmasQuests then
+            local rows, blockers = 0, 0
+            for _, quest in ipairs(status.blocked or {}) do
+                if quest.quest and (tostring(quest.quest):find("Xmas26") or tostring(quest.quest):find("Xmas2026")) then blockers += 1 end
+            end
+            local quests = tonumber(status.beesmasQuests or 0) or 0
+            UI.Labels.BeesmasQuests:SetText("Quests 2026 activas: " .. tostring(quests) .. " | Bloqueos: " .. blockers)
         end
         local eventRows = {}
         for _, item in ipairs(api.GetEvents()) do table.insert(eventRows, (escape(item.kind .. ": " .. item.field .. (item.remainingPollen and (" | " .. number(item.remainingPollen) .. " pollen left") or "")))) end
