@@ -1,7 +1,7 @@
 -- EXA Kaitun / Bee Swarm Simulator route
 if not game:IsLoaded() then game.Loaded:Wait() end
 if game.PlaceId == 1537690962 then
-    local source = game:HttpGet("https://raw.githubusercontent.com/kwbw/EXA-HUB/ff4c10d5cabaabe18acb2761db12d7579e96a2f2/dist/EXA-Kaitun.lua")
+    local source = game:HttpGet("https://raw.githubusercontent.com/kwbw/EXA-HUB/9fb0b23c9b5e2390d257da43810f63fca0ef5df1/dist/EXA-Kaitun.lua")
     local run, problem = loadstring(source, "EXA Kaitun | Bee Swarm")
     assert(run, problem)
     return run()
