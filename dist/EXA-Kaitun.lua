@@ -347,7 +347,8 @@ local runtime = {
         toysUsed = 0, last = nil, PresentBackoff = 0 },
     BeesmasOnly = { message = "Ready", tokens = 0, snowflakes = 0, gingerbread = 0,
         sweeps = 0, skipped = 0, festiveUses = 0, toysUsed = 0, lastToy = nil, lastToken = nil,
-        FestiveBackoff = 0, mobsKilled = 0, lastMob = nil, planterStock = 0, planterGrowth = nil,
+        FestiveBackoff = 0, mobsKilled = 0, lastMob = nil, MobBackoff = {}, MobFails = {},
+        planterStock = 0, planterGrowth = nil,
         planted = 0, harvests = 0, PlanterBackoff = 0, PlanterBuyBackoff = 0 },
     BloomState = nil, BloomFailures = setmetatable({}, { __mode = "k" }),
 }
@@ -367,7 +368,7 @@ if env.BSS_KAITUN then
     runtime.PreviousLoot=old.Loot
     runtime.PreviousQuestBudget=old.QuestSupport and {gumdrops=old.QuestSupport.gumdrops,crafts=old.QuestSupport.crafts}
 end
-local API = { Config = Config, Guide = GUIDE, Version = "0.43.0" }
+local API = { Config = Config, Guide = GUIDE, Version = "0.44.0" }
 API.SaveConfig = saveOptions
 API.ConfigPath = optionsPath
 -- ITEM_POLICY_BEGIN
@@ -3426,14 +3427,14 @@ end
 })
 -- MATERIAL_MODULE_END
 
-function API.Plan(snapshot)
+function API.Plan(snapshot, options)
     local blocked = {}
     settleSproutEnd()
     if snapshot.health and snapshot.maxHealth and snapshot.health < snapshot.maxHealth * 0.55 then
         return { kind = "Recover", reason = "Recover health at the hive" }, blocked
     end
     if Config.BeesmasOnly and beesmasOnlyPlan then
-        return beesmasOnlyPlan(snapshot), blocked
+        return beesmasOnlyPlan(snapshot, options), blocked
     end
     -- A sprout's own reward pile outranks a new sprout, conversion and every
     -- quest action: drops expire quickly once the sprout pops.
@@ -5243,11 +5244,21 @@ local function tokenIcon(part)
 end
 
 -- Snowflake and Gingerbread Bear share their icons between the token and the
--- EggTypes definition; AgedGingerbreadBear uses the same cookie icon.
+-- EggTypes definition; AgedGingerbreadBear uses the same cookie icon. Resolve
+-- the live IDs from EggTypes so a game-side asset change cannot silently break
+-- the exclusive token filter.
 local BEESMAS_ONLY_ICONS = {
     Snowflake = "rbxassetid://6087969886",
     Gingerbread = "rbxassetid://6077173317",
 }
+do
+    local okS, snow = pcall(EggTypes.Get, "Snowflake")
+    local okG, ginger = pcall(EggTypes.Get, "GingerbreadBear")
+    local liveSnow = okS and type(snow) == "table" and (snow.Icon or snow.ProportionateIcon) or nil
+    local liveGinger = okG and type(ginger) == "table" and (ginger.Icon or ginger.ProportionateIcon) or nil
+    if type(liveSnow) == "string" and liveSnow ~= "" then BEESMAS_ONLY_ICONS.Snowflake = liveSnow end
+    if type(liveGinger) == "string" and liveGinger ~= "" then BEESMAS_ONLY_ICONS.Gingerbread = liveGinger end
+end
 local function beesmasTokenKind(part)
     local icon = tokenIcon(part)
     if icon == BEESMAS_ONLY_ICONS.Snowflake then return "Snowflake" end
@@ -5562,10 +5573,8 @@ end
 local function beesmasOnlyCandidates(anchor, radius)
     local folder = workspace:FindFirstChild("Collectibles")
     if not folder then return {} end
-    local list, scanned = {}, 0
+    local list = {}
     for _, token in ipairs(folder:GetChildren()) do
-        scanned += 1
-        if scanned > 512 then break end
         if not (API.Loot and API.Loot.confirmed[token])
             and (not anchor or (token.Position - anchor).Magnitude <= radius)
             and beesmasTokenWanted(token) and API.IsLootAvailable(token) then
@@ -5705,7 +5714,11 @@ local BEESMAS_ONLY_MOBS = {
 
 local function beesmasOnlyMobLevelOk(target, snapshot)
     local level = monsterLevel(target)
-    if level == math.huge then return true end
+    if level == math.huge then
+        -- MonsterSpawners are BaseParts with no level value; in exclusive mode an
+        -- unreadable level cannot be proven safe, so skip spawners but keep live models.
+        return target:IsA("Model")
+    end
     local maxLevel = 1
     for _, cell in ipairs(snapshot and snapshot.cells or {}) do maxLevel = math.max(maxLevel, cell.level or 1) end
     return level <= maxLevel + 1
@@ -5714,31 +5727,35 @@ end
 local function beesmasOnlyMobTarget(snapshot)
     if not (Config.BeesmasOnlyMobs and Config.BeesmasOnlySnowflakes and Config.AutoCombat) then return nil end
     if os.clock() < (runtime.CombatBackoff or 0) then return nil end
+    local state = runtime.BeesmasOnly
+    local now = os.clock()
     local stats
     for _, entry in ipairs(BEESMAS_ONLY_MOBS) do
-        local target = liveMonster(entry.name)
-        if target then
-            local hum = target:FindFirstChildOfClass("Humanoid")
-            local immune = target:FindFirstChild("Immune")
-            local usable = hum and hum.Health > 0 and not (immune and immune.Value)
-                and beesmasOnlyMobLevelOk(target, snapshot)
-            if usable then
-                if entry.boss then
-                    if API.BossPolicy:Ready(entry.name) then
-                        stats = stats or Cache:Get() or Cache:Update()
-                        if API.CheckBossLevel(entry.name, stats, target) then
-                            return { monster = entry.name, monsterTarget = target }
+        if (state.MobBackoff[entry.name] or 0) <= now then
+            local target = liveMonster(entry.name)
+            if target then
+                local hum = target:FindFirstChildOfClass("Humanoid")
+                local immune = target:FindFirstChild("Immune")
+                local usable = hum and hum.Health > 0 and not (immune and immune.Value)
+                    and beesmasOnlyMobLevelOk(target, snapshot)
+                if usable then
+                    if entry.boss then
+                        if API.BossPolicy:Ready(entry.name) then
+                            stats = stats or Cache:Get() or Cache:Update()
+                            if API.CheckBossLevel(entry.name, stats, target) then
+                                return { monster = entry.name, monsterTarget = target }
+                            end
                         end
+                    else
+                        return { monster = entry.name, monsterTarget = target }
                     end
-                else
-                    return { monster = entry.name, monsterTarget = target }
                 end
             end
         end
     end
     stats = stats or Cache:Get() or Cache:Update()
     for _, entry in ipairs(BEESMAS_ONLY_MOBS) do
-        if not entry.boss then
+        if not entry.boss and (state.MobBackoff[entry.name] or 0) <= now then
             local spawner = readySpawner(entry.name, stats)
             if spawner and beesmasOnlyMobLevelOk(spawner, snapshot) then
                 return { monster = entry.name, spawner = spawner }
@@ -5756,7 +5773,9 @@ local BEESMAS_ONLY_TOY_ORDER = {
 
 beesmasOnlyPlan = function(snapshot, options)
     local opts = options or {}
-    local state = runtime.BeesmasOnly
+    -- Read-only callers (API.Inspect) plan against a shadow state so polling
+    -- the UI never overwrites live messages, stock or growth.
+    local state = opts.readOnly and setmetatable({}, { __index = runtime.BeesmasOnly }) or runtime.BeesmasOnly
     local targets = {}
     if Config.BeesmasOnlySnowflakes then targets[#targets + 1] = "Snowflake" end
     if Config.BeesmasOnlyGingerbread then targets[#targets + 1] = "Gingerbread Bear" end
@@ -7248,8 +7267,10 @@ do
         local zones = workspace:FindFirstChild("FlowerZones")
         local field = action.field and zones and zones:FindFirstChild(action.field) or nil
         if not (field and field:IsA("BasePart")) then
+            field = nil
             for _, part in ipairs(zones and zones:GetChildren() or {}) do
-                if part:IsA("BasePart") then field = part break end
+                if part:IsA("BasePart") and part.Name:find("Field", 1, true)
+                    and not part.Name:find("Brick", 1, true) then field = part break end
             end
         end
         assert(field, "Beesmas field unavailable")
@@ -7326,14 +7347,16 @@ do
         local credited = false
         for _ = 1, 5 do
             waitFor(0.35, generation)
-            if (tonumber((Cache:Update().Eggs or {}).FestivePlanter) or 0) > before then credited = true break end
+            local after = Cache:Update() or {}
+            if (tonumber((after.Eggs or {}).FestivePlanter) or 0) > before then credited = true break end
         end
         if not credited then
             state.PlanterBuyBackoff = os.clock() + 120
             error("Beesmas Festive Planter purchase not credited")
         end
         state.PlanterBuyBackoff = 0
-        state.planterStock = tonumber((Cache:Update().Eggs or {}).FestivePlanter) or (before + 1)
+        local afterBuy = Cache:Update() or {}
+        state.planterStock = tonumber((afterBuy.Eggs or {}).FestivePlanter) or (before + 1)
         state.message = "Festive Planter comprado"
         runtime.SnapshotAt = 0
         log("Beesmas", state.message)
@@ -7359,11 +7382,6 @@ do
                 state.PlanterBackoff = os.clock() + 30
                 state.message = "Festive Planter ya no esta en el mapa"
                 runtime.SnapshotAt = 0
-                return false
-            end
-            if owned.Type ~= "Festive" then
-                state.PlanterBackoff = os.clock() + 30
-                state.message = "Festive Planter no verificado en el mapa"
                 return false
             end
             if (tonumber(owned.GrowthPercent) or 0) < 1 then
@@ -8571,6 +8589,8 @@ local function combat(action, generation)
         if Config.BeesmasOnly then
             runtime.BeesmasOnly.mobsKilled += after - before
             runtime.BeesmasOnly.lastMob = monsterType
+            runtime.BeesmasOnly.MobFails[monsterType] = nil
+            runtime.BeesmasOnly.MobBackoff[monsterType] = nil
         end
         log("Combat", monsterType .. " derrotado (" .. tostring(after - before) .. ")")
         -- Kill drops (honey, treats, eggs, event tokens) land as a pile at the
@@ -8579,6 +8599,15 @@ local function combat(action, generation)
 
     else
         runtime.CombatBackoff = os.clock() + 20
+        if Config.BeesmasOnly then
+            -- Exclusive mode re-plans the same hunt after the global backoff;
+            -- exponential per-monster backoff stops an unkillable target from
+            -- monopolising the planner.
+            local only = runtime.BeesmasOnly
+            local fails = (only.MobFails[monsterType] or 0) + 1
+            only.MobFails[monsterType] = fails
+            only.MobBackoff[monsterType] = os.clock() + math.min(120, 20 * (2 ^ math.min(fails - 1, 4)))
+        end
         log("Combat", "No verified kill for " .. monsterType)
     end
     -- Also sweep when the model vanished but the kill counter arrived late or another bee got credit.
@@ -8613,7 +8642,7 @@ end
 
 function API.Inspect()
     local snap = readSnapshot(true)
-    local action, blocked = API.Plan(snap)
+    local action, blocked = API.Plan(snap, { readOnly = true })
     return { snapshot = snap, nextAction = action, blocked = blocked, order = questOrder(snap.bees), guide = GUIDE }
 end
 
@@ -9252,7 +9281,17 @@ function API.RunSelfTests()
     local beesmasOnlyMessageSaved = runtime.BeesmasOnly.message
     local beesmasOnlyPlanterSaved = { stock = runtime.BeesmasOnly.planterStock, growth = runtime.BeesmasOnly.planterGrowth }
     local planterBuyBackoffSaved = runtime.BeesmasOnly.PlanterBuyBackoff
+    local beesmasOnlyBackoffsSaved = {
+        PlanterBackoff = runtime.BeesmasOnly.PlanterBackoff,
+        FestiveBackoff = runtime.BeesmasOnly.FestiveBackoff,
+        MobBackoff = runtime.BeesmasOnly.MobBackoff,
+        MobFails = runtime.BeesmasOnly.MobFails,
+    }
     runtime.BeesmasOnly.PlanterBuyBackoff = 0
+    runtime.BeesmasOnly.PlanterBackoff = 0
+    runtime.BeesmasOnly.FestiveBackoff = 0
+    runtime.BeesmasOnly.MobBackoff = {}
+    runtime.BeesmasOnly.MobFails = {}
     local function hideLiveBeesmasState()
         local folder = workspace:FindFirstChild("Collectibles")
         for _, token in ipairs(folder and folder:GetChildren() or {}) do
@@ -10020,6 +10059,30 @@ function API.RunSelfTests()
     Config.BeesmasOnlySnowflakes = true
     table.insert(tests, "Exclusive Beesmas mode hunts Snowflake mobs only with the mobs and Snowflakes toggles on")
 
+    -- 0.44.0: unreadable spawner levels are skipped and per-monster backoff stops loops.
+    local fakeSpawnerPart = Instance.new("Part")
+    fakeSpawnerPart.Name = "EXA Spawner No Level"
+    local spTag = Instance.new("StringValue")
+    spTag.Name, spTag.Value, spTag.Parent = "MonsterType", "Rhino Beetle", fakeSpawnerPart
+    fakeSpawnerPart.Parent = workspace
+    table.insert(testCleanup, function() fakeSpawnerPart:Destroy() end)
+    assert(beesmasOnlyMobLevelOk(fakeSpawnerPart, mobSnap) == false,
+        "A spawner without a level value must not pass the exclusive level gate")
+    assert(beesmasOnlyMobLevelOk(fakeRhino, mobSnap) == true,
+        "A live monster model without a level value stays eligible")
+    runtime.BeesmasOnly.MobBackoff["Rhino Beetle"] = os.clock() + 30
+    local backoffMobPlan = beesmasOnlyPlan(mobSnap, { skipTokens = true, skipSprout = true })
+    assert(backoffMobPlan.kind ~= "Combat" or backoffMobPlan.monster ~= "Rhino Beetle",
+        "Per-monster backoff must stop re-scheduling the same failed hunt")
+    runtime.BeesmasOnly.MobBackoff["Rhino Beetle"] = 0
+    table.insert(tests, "Exclusive Beesmas mode skips level-less spawners and honors per-monster backoff")
+
+    runtime.BeesmasOnly.message = "Centinela"
+    beesmasOnlyPlan(mobSnap, { readOnly = true, skipTokens = true, skipCombat = true, skipSprout = true })
+    assert(runtime.BeesmasOnly.message == "Centinela",
+        "Read-only planning must not mutate live BeesmasOnly state")
+    table.insert(tests, "Read-only planning leaves live exclusive Beesmas state untouched")
+
     local planterSnap = snapshot()
     planterSnap.currentZone = "Blue Flower Field"
     planterSnap.beesmas = { readyToys = {}, readyBoxes = {}, festiveBean = 0, festiveCooldown = 0,
@@ -10101,6 +10164,10 @@ function API.RunSelfTests()
     runtime.BeesmasOnly.planterStock = beesmasOnlyPlanterSaved.stock
     runtime.BeesmasOnly.planterGrowth = beesmasOnlyPlanterSaved.growth
     runtime.BeesmasOnly.PlanterBuyBackoff = planterBuyBackoffSaved
+    runtime.BeesmasOnly.PlanterBackoff = beesmasOnlyBackoffsSaved.PlanterBackoff
+    runtime.BeesmasOnly.FestiveBackoff = beesmasOnlyBackoffsSaved.FestiveBackoff
+    runtime.BeesmasOnly.MobBackoff = beesmasOnlyBackoffsSaved.MobBackoff
+    runtime.BeesmasOnly.MobFails = beesmasOnlyBackoffsSaved.MobFails
     for _, key in ipairs(keys) do Config[key] = saved[key] end
     runtime.TreatsSpent = spent
     runtime.CodesDone = codesDoneSaved
